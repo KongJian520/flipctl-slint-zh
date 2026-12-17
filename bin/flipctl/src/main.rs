@@ -4914,7 +4914,9 @@ fn png(
                     detail::eth_links(&w.get()),
                 )));
                 screen.set_eth_selected(select.unwrap_or(0));
-                screen.set_breadcrumb("> Network > Ethernet".into());
+                screen.set_breadcrumb(
+                    format!("> {} > {}", flipper_ui::strings::t("Network"), flipper_ui::strings::t("Ethernet")).into(),
+                );
                 screen.set_screen(Screen::Ethernet);
             }
             // The two update screens read the build server in a thread. A frame of
