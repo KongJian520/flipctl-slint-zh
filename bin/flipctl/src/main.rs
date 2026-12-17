@@ -10,13 +10,72 @@
 
 use std::process::ExitCode;
 
+/// Where the Language row remembers its choice between runs.
+fn language_file() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    base.join("flipctl").join("lang")
+}
+
+/// The language saved on the Language row, if one was.
+fn saved_language() -> Option<String> {
+    let text = std::fs::read_to_string(language_file()).ok()?;
+    let id = text.trim();
+    if id.is_empty() { None } else { Some(id.to_string()) }
+}
+
+/// Remember the choice so the next start speaks it.
+fn save_language(id: &str) {
+    let path = language_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, format!("{id}\n")) {
+        eprintln!("language       cannot save {}: {e}", path.display());
+    }
+}
+
+/// Step the panel's language through the locales the build carries and remember
+/// the choice. True when it moved.
+fn step_language(step: i32) -> bool {
+    let locales = flipper_ui::strings::locales();
+    if locales.len() < 2 {
+        return false;
+    }
+    let at = flipper_ui::strings::locale().id;
+    let cur = locales.iter().position(|l| l.id == at).unwrap_or(0) as i32;
+    let next = (cur + step).rem_euclid(locales.len() as i32) as usize;
+    let id = locales[next].id;
+    if !flipper_ui::strings::set_locale(id) {
+        return false;
+    }
+    save_language(id);
+    eprintln!("language       {id}");
+    true
+}
+
 fn main() -> ExitCode {
     // The panel speaks Chinese unless told otherwise. The library defaults to the
     // source language so the golden renders read English; the binary picks.
     flipper_ui::strings::set_locale("zh-Hans");
-    if let Ok(id) = std::env::var("FLIPCTL_LANG") {
-        if !flipper_ui::strings::set_locale(&id) {
-            eprintln!("language       `{id}` is not a locale in this build");
+    match std::env::var("FLIPCTL_LANG") {
+        // The environment wins, for a screenshot or a service that pins one.
+        Ok(id) => {
+            if !flipper_ui::strings::set_locale(&id) {
+                eprintln!("language       `{id}` is not a locale in this build");
+            }
+        }
+        // Otherwise the language chosen on the Settings row last time.
+        Err(_) => {
+            if let Some(id) = saved_language() {
+                if !flipper_ui::strings::set_locale(&id) {
+                    eprintln!("language       saved `{id}` is not a locale in this build");
+                }
+            }
         }
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -576,6 +635,8 @@ mod demo {
         /// The booted profile's own row, named for the profile (see [`label`]).
         /// Nothing behind it yet in any of them, so it says so as `Unported` does.
         Profile,
+        /// Step to the next language the build carries, and remember it.
+        Language,
     }
 
     /// Which detail screen a row opens.
@@ -639,6 +700,8 @@ mod demo {
         Anim(Param),
         /// `< ON >` / `< OFF >` for debug mode.
         DebugMode,
+        /// The panel's language, between chevrons: the locale's own name.
+        Language,
     }
 
     pub struct Row {
@@ -703,6 +766,7 @@ mod demo {
             Row { label: "Power", icon: 16, frames: 1, stat: Stat::None, act: Act::Sub(&POWER) },
             Row { label: "Haptics & LEDs", icon: 17, frames: 1, stat: Stat::None, act: Act::Sub(&HAPTICS) },
             Row { label: "System", icon: 18, frames: 1, stat: Stat::None, act: Act::Sub(&SYSTEM) },
+            Row { label: "Language", icon: 0, frames: 1, stat: Stat::Language, act: Act::Language },
             Row { label: "About", icon: 19, frames: 1, stat: Stat::None, act: Act::Unported },
             Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
         ],
@@ -826,6 +890,9 @@ mod demo {
                 .map(|v| format!("< {} >", flipper_ui::leds::label(v)))
                 .unwrap_or_default(),
             Stat::Anim(p) => format!("< {} >", flipper_ui::net_leds::label(*p)),
+            // The locale's own name, in its own language, so whoever is looking
+            // for their language can read it off the row.
+            Stat::Language => format!("< {} >", flipper_ui::strings::locale().name),
         }
     }
 
@@ -2300,7 +2367,10 @@ mod detail {
             return out;
         }
         for r in routes {
-            out.push(row(&format!("{} via {}", r.family, r.dev), &r.gateway));
+            out.push(row(
+                &format!("{} {} {}", r.family, flipper_ui::strings::t("via"), r.dev),
+                &r.gateway,
+            ));
             if let Some(m) = r.metric {
                 out.push(dim("metric", &m.to_string()));
             }
@@ -8524,6 +8594,7 @@ fn panel(
                 demo::Act::Anim(p) => Some(p),
                 _ => None,
             };
+            let language = matches!(row.act, demo::Act::Language);
 
             match (on_menu_now, event.key) {
                 // Back leaves the menu rather than the program: the menu is not
@@ -8592,6 +8663,19 @@ fn panel(
                     }
                 }
                 (true, FlipperKey::Ok) if anim.is_some() => {}
+                // The Language row steps with left and right, like a toggle, and
+                // the whole panel repaints in the new language at once.
+                (true, FlipperKey::Left) | (true, FlipperKey::Right) if language => {
+                    let right = event.key == FlipperKey::Right;
+                    if step_language(if right { 1 } else { -1 }) {
+                        arrow = Some((
+                            if right { 2 } else { 1 },
+                            Instant::now()
+                                + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                        ));
+                        demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                    }
+                }
                 (true, FlipperKey::Run) if anim.is_some() => {
                     press.soft(FlipperKey::Run, 4, Instant::now() + flash)
                 }
@@ -9553,6 +9637,12 @@ fn panel(
                         demo::Act::UsbPower => {
                             if let Some(port) = flipper_ui::usb_pd::Port::read() {
                                 ask_usb_power!(port);
+                            }
+                        }
+                        // Ok steps to the next language, as a toggle would flip.
+                        demo::Act::Language => {
+                            if step_language(1) {
+                                demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
                             }
                         }
                         // Changed in place by the key itself, with no flash to wait out.
