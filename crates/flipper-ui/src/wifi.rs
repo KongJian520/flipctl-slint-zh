@@ -11,6 +11,7 @@
 //! server.js polls at, and writes are one-shot commands a caller runs on a thread
 //! of its own because `nmcli device wifi connect` can take twenty-five seconds.
 
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -361,6 +362,82 @@ fn run(args: &[&str]) -> Result<(), String> {
     Err(if stderr.is_empty() { format!("nmcli exited {}", out.status) } else { stderr })
 }
 
+/// How long a join may take, as nmcli's `--wait` in seconds. Association and DHCP
+/// finish well inside it; a wrong password is caught sooner, by `refused`.
+const JOIN_WAIT: &str = "30";
+
+/// How often a join looks at the radio. NetworkManager passes through need-auth for
+/// a moment at the start of every join, and stays there after a refused handshake,
+/// waiting for a new password nobody is there to give: two looks in a row tell the two
+/// apart.
+const AUTH_POLL: Duration = Duration::from_millis(500);
+
+/// Run an nmcli join, `args` after `nmcli --wait`, with a wrong password reported
+/// in words a person can act on as soon as the network refuses it.
+fn join(args: &[&str]) -> Result<(), String> {
+    let mut child = Command::new("nmcli")
+        .args(["--wait", JOIN_WAIT])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut waiting = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            let stderr = stderr.trim();
+            return Err(if stderr.is_empty() {
+                format!("nmcli exited {status}")
+            } else {
+                join_error(stderr)
+            });
+        }
+        std::thread::sleep(AUTH_POLL);
+        let now = output(&["nmcli", "-t", "-f", "GENERAL.TYPE,GENERAL.STATE", "device", "show"])
+            .is_some_and(|text| refused(&text));
+        if waiting && now {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WRONG_PASSWORD.to_string());
+        }
+        waiting = now;
+    }
+}
+
+const WRONG_PASSWORD: &str = "Wrong password";
+
+/// Whether a Wi-Fi device is waiting for a password, in `nmcli -t -f
+/// GENERAL.TYPE,GENERAL.STATE device show`: state 60, need-auth, by number, which
+/// unlike the words after it is not translated.
+fn refused(text: &str) -> bool {
+    let mut wifi = false;
+    text.lines().any(|line| {
+        if let Some(kind) = line.strip_prefix("GENERAL.TYPE:") {
+            wifi = kind == "wifi";
+        }
+        wifi && line.strip_prefix("GENERAL.STATE:").is_some_and(|s| s.starts_with("60 "))
+    })
+}
+
+/// What a failed join says. A refused passphrase reaches nmcli as NetworkManager
+/// asking for new secrets: "password for '802-11-wireless-security.psk' not given"
+/// from its own agent, or "Secrets were required, but not provided".
+fn join_error(stderr: &str) -> String {
+    if stderr.contains("802-11-wireless-security.psk") || stderr.contains("Secrets were required") {
+        WRONG_PASSWORD.to_string()
+    } else {
+        stderr.to_string()
+    }
+}
+
 /// Join a network, creating a profile for it if there is none.
 ///
 /// An empty password joins an open network, and also reuses a saved profile's own
@@ -371,24 +448,47 @@ fn run(args: &[&str]) -> Result<(), String> {
 /// A new password for a saved profile goes into that profile, which is then
 /// brought up. `device wifi connect` with a password would rewrite it instead, and
 /// nmcli before 1.58 drops its key-mgmt doing so (NetworkManager MR 2323).
+///
+/// A join that fails leaves the saved profiles as they were: a profile it created
+/// is deleted, and a saved one gets its old password back.
 pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
-        return run(&["nmcli", "device", "wifi", "connect", ssid]);
+        return join_new(&["device", "wifi", "connect", ssid]);
     }
     match saved_match(&saved(), ssid) {
         Some(name) => {
-            run(&[
-                "nmcli",
-                "connection",
-                "modify",
-                &name,
-                "802-11-wireless-security.psk",
-                password,
-            ])?;
-            run(&["nmcli", "connection", "up", &name])
+            let old = details(&name).password;
+            set_psk(&name, password)?;
+            join(&["connection", "up", &name]).inspect_err(|_| {
+                let _ = run(&["nmcli", "connection", "down", &name]);
+                if !old.is_empty() {
+                    let _ = set_psk(&name, &old);
+                }
+            })
         }
-        None => run(&["nmcli", "device", "wifi", "connect", ssid, "password", password]),
+        None => join_new(&["device", "wifi", "connect", ssid, "password", password]),
     }
+}
+
+fn set_psk(name: &str, psk: &str) -> Result<(), String> {
+    run(&["nmcli", "connection", "modify", name, "802-11-wireless-security.psk", psk])
+}
+
+/// A join that may create a profile, which is deleted again if the join fails.
+fn join_new(args: &[&str]) -> Result<(), String> {
+    let before = uuids();
+    join(args).inspect_err(|_| {
+        for uuid in uuids().iter().filter(|u| !before.contains(u)) {
+            let _ = run(&["nmcli", "connection", "delete", "uuid", uuid]);
+        }
+    })
+}
+
+/// Every profile's UUID, which unlike its name nothing else can share.
+fn uuids() -> Vec<String> {
+    output(&["nmcli", "-t", "-f", "UUID", "connection", "show"])
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Drop the link but keep the profile.
@@ -472,15 +572,8 @@ pub fn security_label(sec: &str) -> String {
 
 /// The tab a modal hangs from. Its own width is what stops the saved-networks
 /// modal shrinking below its title.
-pub const VISIBLE_TAB: &str = "wifi.visible_tab";
-pub const SAVED_TAB: &str = "wifi.saved";
-
-/// The tab's words, which are measured as well as drawn: the width the layout
-/// reserves has to be the width of what ends up on the glass, and a language that
-/// says it in more characters needs the room.
-pub fn tab(title: &'static str) -> &'static str {
-    crate::strings::t(title)
-}
+pub const VISIBLE_TAB: &str = "Visible networks";
+pub const SAVED_TAB: &str = "Saved networks";
 
 /// Where a modal's frame lands and how much of its content fits in it.
 #[derive(Clone, Copy, Debug)]
@@ -570,7 +663,7 @@ pub fn saved_layout(names: &[String]) -> Layout {
         + 2 * metric::WIFI_INNER_PAD
         + 2 * metric::WIFI_TEXT_PAD_L
         + if will_scroll { metric::WIFI_MODAL_GUTTER } else { 0 };
-    let min_w = tw(tab(SAVED_TAB)) + 2 * metric::WIFI_TAB_PAD + metric::WIFI_SAVED_MIN_GAP;
+    let min_w = tw(SAVED_TAB) + 2 * metric::WIFI_TAB_PAD + metric::WIFI_SAVED_MIN_GAP;
     let frame_w = driven.max(min_w).min(metric::WIFI_MODAL_W);
     place(
         frame_w,
@@ -727,9 +820,9 @@ pub struct DetailRow {
     /// A line inside a card, which changes where its rule is inset to and how
     /// light it is drawn.
     pub in_card: bool,
-    /// An action whose value is an ON/OFF toggle, which is Auto join.
+    /// An action whose value is an ON/OFF toggle, which is Auto Join.
     pub toggle: bool,
-    /// A value with nothing behind it yet: "wifi.loading", "open", "-".
+    /// A value with nothing behind it yet: "Loading..", "open", "-".
     pub dim: bool,
     /// Push the value down 2px. The asterisks of a mask sit high in HaxrCorp,
     /// near the ascender, so a mask on the row's own baseline reads as floating.
@@ -742,7 +835,7 @@ fn page_row(kind: i32, y: i32, text: &str, value: &str, chevron: bool, act: Act)
 }
 
 /// What the connected row narrates before the name itself.
-const CONNECTED_TO: &str = "wifi.connected_to";
+const CONNECTED_TO: &str = "Connected to: ";
 
 /// The page's rows, for the radio state as it is now.
 ///
@@ -758,7 +851,7 @@ pub fn page_rows(net: &crate::net::Net) -> Vec<Row> {
         2,
         y,
         "Wi-Fi",
-        if net.wifi_enabled { "state.on" } else { "state.off" },
+        if net.wifi_enabled { "ON" } else { "OFF" },
         false,
         Act::Radio,
     ));
@@ -776,13 +869,13 @@ pub fn page_rows(net: &crate::net::Net) -> Vec<Row> {
         // rather than as the first of a pair with the row below.
         y += metric::WIFI_ROW_H + 1;
     }
-    rows.push(page_row(0, y, "wifi.see_visible", "", true, Act::Visible));
+    rows.push(page_row(0, y, "See visible networks", "", true, Act::Visible));
     y += metric::WIFI_ROW_H;
     rows.push(page_row(1, y, "", "", false, Act::Divider));
     y += metric::WIFI_DIVIDER_H;
-    rows.push(page_row(0, y, "wifi.saved", "", true, Act::Saved));
+    rows.push(page_row(0, y, "Saved networks", "", true, Act::Saved));
     y += metric::WIFI_ROW_H;
-    rows.push(page_row(0, y, "wifi.connect_hidden", "", true, Act::Hidden));
+    rows.push(page_row(0, y, "Connect to Hidden Network", "", true, Act::Hidden));
     rows
 }
 
@@ -889,13 +982,13 @@ fn card_list(out: &mut Vec<DetailRow>, label: &str, items: &[String]) {
 /// gateway and no addresses, which is what makes the card worth drawing for a
 /// saved network as well as for the live one.
 fn family_lines(label: &str, f: &Family) -> Vec<DetailRow> {
-    let mut out = vec![card_kv("wifi.method", &method(&f.method))];
+    let mut out = vec![card_kv("Method:", &method(&f.method))];
     card_list(&mut out, &format!("{label}:"), &f.addresses);
     if !f.gateway.is_empty() {
-        out.push(card_kv("wifi.gateway", &f.gateway));
+        out.push(card_kv("Gateway:", &f.gateway));
     }
     let dns: Vec<String> = f.dns.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-    card_list(&mut out, "wifi.dns", &dns);
+    card_list(&mut out, "DNS:", &dns);
     out
 }
 
@@ -914,8 +1007,8 @@ pub enum DetailAct {
     /// holding OK on it, so there is nothing for a press to do and it does not
     /// flash.
     Password,
-    /// A card. Selectable, and pressing it flashes and does nothing: the
-    /// prototype leaves the address editor for later and this is its handle.
+    /// A card. Selectable, and pressing it says Not implemented: the prototype
+    /// leaves the address editor for later and this is its handle.
     Card,
 }
 
@@ -944,16 +1037,16 @@ pub fn detail_rows(
 ) -> DetailView {
     let mut rows: Vec<DetailRow> = Vec::new();
     if active {
-        rows.push(action("wifi.disconnect", DetailAct::Disconnect));
+        rows.push(action("Disconnect", DetailAct::Disconnect));
         rows.push(drow(0, metric::WIFI_SECTION_H));
     }
-    rows.push(action("wifi.forget", DetailAct::Forget));
+    rows.push(action("Forget this network", DetailAct::Forget));
     rows.push(drow(0, metric::WIFI_SECTION_H));
 
-    let mut auto = action("wifi.auto_join", DetailAct::AutoJoin);
+    let mut auto = action("Auto Join", DetailAct::AutoJoin);
     auto.toggle = true;
     auto.value = match details {
-        Some(d) if d.known => if d.autoconnect { "state.on" } else { "state.off" }.into(),
+        Some(d) if d.known => if d.autoconnect { "ON" } else { "OFF" }.into(),
         _ => "-".into(),
     };
     rows.push(auto);
@@ -983,7 +1076,7 @@ pub fn detail_rows(
         // way, so the section is never an empty hole.
         None => {
             let mut line = drow(6, metric::WIFI_KV_H);
-            line.value = if loading { "wifi.loading" } else { "state.unavailable" }.into();
+            line.value = if loading { "Loading.." } else { "Unavailable" }.into();
             line.in_card = true;
             vec![vec![line]]
         }
@@ -995,7 +1088,7 @@ pub fn detail_rows(
     for row in rows.iter_mut() {
         row.y = y;
         y += row.h;
-        // Auto join and the passphrase get a pixel between them rather than a
+        // Auto Join and the passphrase get a pixel between them rather than a
         // rule: they belong together, and a whole row of air would separate
         // them. The same pixel goes under the pair, pushing the rule below it
         // down by one.
@@ -1089,6 +1182,31 @@ mod tests {
     use super::*;
     use crate::net::Net;
 
+    #[test]
+    fn only_a_wifi_device_waiting_for_a_password_is_refused() {
+        let waiting = "GENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n\n\
+                       GENERAL.TYPE:wifi\nGENERAL.STATE:60 (need-auth)\n";
+        assert!(refused(waiting));
+        let joining = "GENERAL.TYPE:wifi\nGENERAL.STATE:50 (configuring)\n";
+        assert!(!refused(joining));
+        let other = "GENERAL.TYPE:gsm\nGENERAL.STATE:60 (need-auth)\n\
+                     GENERAL.TYPE:wifi\nGENERAL.STATE:30 (disconnected)\n";
+        assert!(!refused(other));
+    }
+
+    #[test]
+    fn a_refused_passphrase_reads_as_a_wrong_password() {
+        let agent = "Warning: password for '802-11-wireless-security.psk' not given in \
+                     'passwd-file' and nmcli cannot ask without '--ask' option.\n\
+                     Error: Timeout 30 sec expired.";
+        assert_eq!(join_error(agent), "Wrong password");
+        let secrets =
+            "Error: Connection activation failed: Secrets were required, but not provided.";
+        assert_eq!(join_error(secrets), "Wrong password");
+        let gone = "Error: No network with SSID 'x' found.";
+        assert_eq!(join_error(gone), gone);
+    }
+
     /// A profile's settings as nmcli reports them for a live connection.
     fn live_details() -> Details {
         Details {
@@ -1174,7 +1292,7 @@ mod tests {
     fn the_saved_list_is_as_wide_as_its_longest_name() {
         let short = saved_layout(&["a".into()]);
         // Never narrower than its own tab with room either side.
-        let min = tw(tab(SAVED_TAB)) + 2 * metric::WIFI_TAB_PAD + metric::WIFI_SAVED_MIN_GAP;
+        let min = tw(SAVED_TAB) + 2 * metric::WIFI_TAB_PAD + metric::WIFI_SAVED_MIN_GAP;
         assert_eq!(short.frame_w, min);
         // Centred on the panel.
         assert_eq!(short.frame_x, (i32::from(crate::PANEL_W) - short.frame_w) / 2);
@@ -1218,7 +1336,7 @@ mod tests {
         let rows = page_rows(&off);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].act, Act::Radio);
-        assert_eq!(rows[0].value, "state.off"); // the model carries ids; the panel draws words
+        assert_eq!(rows[0].value, "OFF");
         assert_eq!(rows[0].y, metric::WIFI_CONTAINER_Y);
     }
 
@@ -1278,7 +1396,7 @@ mod tests {
         }
         assert!(view.content_h >= expected);
 
-        // Auto join and the passphrase are a pixel apart, not a row.
+        // Auto Join and the passphrase are a pixel apart, not a row.
         let auto = view.rows.iter().find(|r| r.act == DetailAct::AutoJoin).unwrap();
         let pw = view.rows.iter().find(|r| r.act == DetailAct::Password).unwrap();
         assert_eq!(pw.y - (auto.y + auto.h), 1);
@@ -1339,13 +1457,10 @@ mod tests {
         let card = view.rows.iter().find(|r| r.kind == 7).unwrap();
         assert!(card.selectable);
         let line = view.rows.iter().find(|r| r.kind == 6).unwrap();
-        assert_eq!(line.value, "wifi.loading");
+        assert_eq!(line.value, "Loading..");
         // And one that failed to read says something different.
         let gone = detail_rows(None, false, false, false);
-        assert_eq!(
-            gone.rows.iter().find(|r| r.kind == 6).unwrap().value,
-            "state.unavailable"
-        );
+        assert_eq!(gone.rows.iter().find(|r| r.kind == 6).unwrap().value, "Unavailable");
     }
 
     #[test]
@@ -1468,7 +1583,6 @@ mod tests {
         let stderr = "Warning: password not given.\nError: Secrets were required.\n";
         assert_eq!(reason(stderr), "Error: Secrets were required.");
         assert_eq!(whole(stderr), "Warning: password not given. Error: Secrets were required.");
-        // nmcli's own words, not ours: this is the message a dynamic error carries.
         assert_eq!(reason("\nNo network found\n"), "No network found");
         assert_eq!(reason(""), "");
     }

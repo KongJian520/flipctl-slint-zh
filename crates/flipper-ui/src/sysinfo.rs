@@ -320,236 +320,6 @@ pub fn fmt_time(sec: Option<i64>) -> String {
     }
 }
 
-// ── Modem ──────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Modem {
-    pub available: bool,
-    pub model: String,
-    pub operator: String,
-    pub state: String,
-    /// Access technologies as ModemManager reports them, e.g. ["lte"].
-    pub access_tech: Vec<String>,
-    pub signal_quality: Option<i32>,
-    pub ip4: String,
-    pub iface: String,
-    /// Cell identity, from qmicli's serving-system and cell-location views.
-    pub cell_id: String,
-    pub tac: String,
-    pub mcc: String,
-    pub mnc: String,
-    pub pci: String,
-    pub earfcn: String,
-    pub band: String,
-    pub rsrp: String,
-    pub rsrq: String,
-    pub sinr: String,
-    /// Negotiated link rates in Mbit/s.
-    pub dl_mbps: Option<f32>,
-    pub ul_mbps: Option<f32>,
-}
-
-/// The value of a `"key": ...` pair in a flat-ish JSON blob.
-///
-/// mmcli's `-J` output is nested, but every field this screen wants has a unique
-/// key name, so a scan for the key beats carrying a JSON parser. Values are
-/// returned verbatim minus surrounding quotes; `--` and empty string both become
-/// empty, since mmcli uses `--` for "not applicable".
-fn json_value(src: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":");
-    let mut at = src.find(&needle)? + needle.len();
-    let bytes = src.as_bytes();
-    while at < bytes.len() && (bytes[at] as char).is_whitespace() {
-        at += 1;
-    }
-    let rest = &src[at..];
-    let raw = if rest.starts_with('"') {
-        let end = rest[1..].find('"')? + 1;
-        rest[1..end].to_string()
-    } else {
-        let end = rest.find([',', '}', ']', '\n']).unwrap_or(rest.len());
-        rest[..end].trim().to_string()
-    };
-    (raw != "--" && !raw.is_empty() && raw != "null").then_some(raw)
-}
-
-/// `json_value`, but only searching after `scope`.
-///
-/// Needed because a few key names are not unique in mmcli's output: `value`
-/// appears under both signal-quality and other blocks, and `address` under both
-/// ipv4-config and ipv6-config. Anchoring on the parent key first is enough to
-/// disambiguate without a real parser.
-fn json_value_in(src: &str, scope: &str, key: &str) -> Option<String> {
-    let at = src.find(&format!("\"{scope}\""))?;
-    json_value(&src[at..], key)
-}
-
-/// The strings of a `"key": [...]` array.
-fn json_array(src: &str, key: &str) -> Vec<String> {
-    let needle = format!("\"{key}\":");
-    let Some(at) = src.find(&needle) else {
-        return Vec::new();
-    };
-    let rest = &src[at + needle.len()..];
-    let Some(open) = rest.find('[') else {
-        return Vec::new();
-    };
-    let Some(close) = rest[open..].find(']') else {
-        return Vec::new();
-    };
-    rest[open + 1..open + close]
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| !s.is_empty() && s != "--")
-        .collect()
-}
-
-/// The first capture of a pattern shaped `<label><ws>'<value>'`.
-///
-/// qmicli prints human-readable output, not JSON, so the prototype regexes it.
-/// Every field it wants has the same shape, so one scan for the label followed by
-/// the next quoted run replaces the regex engine.
-fn quoted_after(src: &str, label: &str) -> String {
-    let Some(at) = src.find(label) else {
-        return String::new();
-    };
-    let rest = &src[at + label.len()..];
-    let Some(open) = rest.find('\'') else {
-        return String::new();
-    };
-    let Some(close) = rest[open + 1..].find('\'') else {
-        return String::new();
-    };
-    rest[open + 1..open + 1 + close].to_string()
-}
-
-/// Negotiated speed of `iface`, from sysfs rather than ethtool.
-fn link_mbps(iface: &str) -> Option<f32> {
-    read_i64(format!("/sys/class/net/{iface}/speed")).map(|v| v as f32)
-}
-
-/// The modem NetworkManager can see, as a ModemManager index.
-///
-/// Asked rather than assumed: the old code read modem 0, which is the only modem on
-/// this board and the wrong one, or none at all, anywhere else. NetworkManager is
-/// asked first because it is the answer to "is there a modem at all" and costs one
-/// call; the index comes from ModemManager, which is the only place it exists.
-fn modem_index() -> Option<String> {
-    use std::sync::{Mutex, OnceLock};
-    static HELD: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> = OnceLock::new();
-    let held = HELD.get_or_init(|| Mutex::new(None));
-    if let Ok(slot) = held.lock() {
-        if let Some((at, found)) = slot.as_ref() {
-            if at.elapsed() < NM_FRESH {
-                return found.clone();
-            }
-        }
-    }
-    let found = read_modem_index();
-    if let Ok(mut slot) = held.lock() {
-        *slot = Some((std::time::Instant::now(), found.clone()));
-    }
-    found
-}
-
-/// Which modem ModemManager has, asked of NetworkManager first.
-///
-/// Two subprocesses, so it is remembered for as long as the rest of what only NM
-/// knows: a modem does not appear twice a second, and the page that shows one polls
-/// twice a second.
-fn read_modem_index() -> Option<String> {
-    let devices = output(&["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])?;
-    let present = devices
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .any(|(_, kind)| matches!(kind, "gsm" | "cdma" | "wwan"));
-    if !present {
-        return None;
-    }
-    // `mmcli -L` lists object paths; the trailing number is what -m takes.
-    let listed = output(&["mmcli", "-L"])?;
-    listed
-        .split_whitespace()
-        .find(|w| w.contains("/Modem/"))
-        .and_then(|path| path.rsplit('/').next())
-        .map(str::to_string)
-}
-
-pub fn modem(qmi_dev: &str) -> Modem {
-    let mut m = Modem::default();
-    let Some(index) = modem_index() else {
-        return m;
-    };
-    let Some(mm) = output(&["mmcli", "-m", &index, "-J"]) else {
-        return m;
-    };
-    m.available = true;
-    m.model = json_value(&mm, "model").unwrap_or_default();
-    m.operator = json_value(&mm, "operator-name").unwrap_or_default();
-    m.state = json_value(&mm, "state").unwrap_or_default();
-    m.access_tech = json_array(&mm, "access-technologies");
-    m.signal_quality = json_value_in(&mm, "signal-quality", "value").and_then(|v| v.parse().ok());
-
-    // The newest bearer carries the active connection's addresses.
-    if let Some(path) = json_array(&mm, "bearers").last() {
-        if let Some(num) = path.rsplit('/').next() {
-            if let Some(b) = output(&["mmcli", "-b", num, "-J"]) {
-                m.ip4 = json_value_in(&b, "ipv4-config", "address").unwrap_or_default();
-                m.iface = json_value(&b, "interface").unwrap_or_default();
-            }
-        }
-    }
-    if !m.iface.is_empty() {
-        m.dl_mbps = link_mbps(&m.iface);
-        m.ul_mbps = m.dl_mbps;
-    }
-
-    // Cell identity. These three calls are why the whole struct is refreshed on a
-    // background thread: each opens the QMI device and takes ~100ms.
-    let qmi = |arg: &str| {
-        output(&["qmicli", "-d", qmi_dev, "--device-open-proxy", arg]).unwrap_or_default()
-    };
-    let ss = qmi("--nas-get-serving-system");
-    m.cell_id = quoted_after(&ss, "3GPP cell ID:");
-    m.tac = quoted_after(&ss, "LTE tracking area code:");
-    m.mcc = quoted_after(&ss, "MCC:");
-    m.mnc = quoted_after(&ss, "MNC:");
-
-    let cl = qmi("--nas-get-cell-location-info");
-    m.pci = quoted_after(&cl, "Serving Cell ID:");
-    // The channel number's parenthetical is the band, e.g. "1850" (Band 3).
-    if let Some(at) = cl.find("EUTRA Absolute RF Channel Number:") {
-        let rest = &cl[at..];
-        m.earfcn = quoted_after(rest, "EUTRA Absolute RF Channel Number:");
-        if let (Some(o), Some(c)) = (rest.find('('), rest.find(')')) {
-            if o < c {
-                m.band = rest[o + 1..c].to_string();
-            }
-        }
-    }
-
-    let sig = qmi("--nas-get-signal-strength");
-    m.rsrp = quoted_after(&sig, "RSRP:");
-    m.rsrq = quoted_after(&sig, "RSRQ:");
-    m.sinr = quoted_after(&sig, "SINR");
-    m
-}
-
-/// Bars 0..=5 from a signal quality percentage, as the modem screen shows them.
-pub fn signal_bars(quality: Option<i32>) -> i32 {
-    match quality {
-        None => 0,
-        Some(q) => match q {
-            0 => 0,
-            1..=20 => 1,
-            21..=40 => 2,
-            41..=60 => 3,
-            61..=80 => 4,
-            _ => 5,
-        },
-    }
-}
-
 // ── Update ─────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -645,18 +415,25 @@ pub struct Iface {
 /// the port is `ens18` or `enp3s0`, and a fixed list shows an empty page.
 ///
 /// What is wanted is the hardware, and `is_hardware` is exactly that question.
-/// Wireless is left out because it has a page of its own, and the modem's wwan
-/// because it is not an ethernet port.
+/// Wireless is left out because it has a page of its own, and a modem because it is
+/// not an ethernet port.
 pub fn eth_ifaces() -> Vec<String> {
     let mut names: Vec<String> = hardware_ifaces()
         .into_iter()
         .filter(|name| {
-            !Path::new(&format!("/sys/class/net/{name}/wireless")).is_dir()
-                && !name.starts_with("wwan")
+            !Path::new(&format!("/sys/class/net/{name}/wireless")).is_dir() && !is_wwan(name)
         })
         .collect();
     names.sort();
     names
+}
+
+/// Whether the interface `name` is a modem's. Asked of the driver, whose `DEVTYPE` is
+/// `wwan` before udev renames the interface for where the modem sits and after: a
+/// Quectel on USB is `wwu1u4i3`, which no test of the name would have caught.
+pub fn is_wwan(name: &str) -> bool {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/uevent"))
+        .is_ok_and(|said| said.lines().any(|line| line.trim() == "DEVTYPE=wwan"))
 }
 
 /// Every interface with hardware behind it, in name order.
@@ -935,18 +712,21 @@ pub struct Install {
     pub bundle: Option<Installed>,
     /// A custom install's components, in [`PARTS`] order.
     pub parts: Vec<Installed>,
+    /// What has been written to a part since, the latest of each, in [`PARTS`]
+    /// order. The install record itself is never changed.
+    pub updates: Vec<Installed>,
 }
 
 impl Install {
     /// Whether there is a record at all.
     pub fn is_empty(&self) -> bool {
-        self.bundle.is_none() && self.parts.is_empty()
+        self.bundle.is_none() && self.parts.is_empty() && self.updates.is_empty()
     }
 }
 
 /// The components of a custom install, in the order they are shown: the system
 /// first, then what boots it.
-pub const PARTS: [&str; 4] = ["rootfs", "u-boot", "boot-menu", "recovery"];
+pub const PARTS: [&str; 5] = ["rootfs", "u-boot", "boot-menu", "recovery", "mcu-firmware"];
 
 /// A build the installer wrote and the sources it was made from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -957,6 +737,11 @@ pub struct Installed {
     /// When it was built, as the build server stamps it: `2026-10-10T02:19:12Z`.
     pub built: String,
     pub sources: Vec<Source>,
+    /// An update from the update directory: its channel, version and file's sha256.
+    /// Empty for a build off the build server, which has a number instead.
+    pub channel: String,
+    pub version: String,
+    pub sha256: String,
 }
 
 /// One codebase a build was made from.
@@ -967,44 +752,71 @@ pub struct Source {
     pub revision: String,
 }
 
-/// The installer's record, as the metadata partition holds it now. It takes root
-/// and a subprocess, so it is not part of [`system`]: read it once per look, not
-/// every poll. Empty without one, or without the tool to read it.
+/// The installer's record and the updates since, as the metadata partition holds
+/// them now. It takes root and a subprocess, so it is not part of [`system`]: read it
+/// once per look, not every poll. Empty without one, or without the tool to read it.
 pub fn install() -> Install {
-    crate::boot::sudo(&["flipmeta", "get", "install"])
-        .map(|json| parse_install(&json))
-        .unwrap_or_default()
+    crate::boot::sudo(&["flipmeta", "get"]).map(|json| parse_metadata(&json)).unwrap_or_default()
+}
+
+/// The whole metadata document: `install` as the installer wrote it, and `updates`,
+/// a record per part flipctl has written since.
+pub fn parse_metadata(text: &str) -> Install {
+    use crate::update::json;
+    let mut install = json::object(text, "install").map(parse_install).unwrap_or_default();
+    if let Some(updates) = json::object(text, "updates") {
+        install.updates = PARTS
+            .iter()
+            .filter_map(|name| json::object(updates, name).map(|u| read_record(name, u)))
+            .collect();
+    }
+    install
+}
+
+/// One build record: `{build, sourcestamps}` off the build server, or a version of
+/// the update directory, `{channel, version, url, sha256}`.
+fn read_record(name: &str, record: &str) -> Installed {
+    use crate::update::json;
+    let build = json::object(record, "build").unwrap_or("");
+    let field = |record: &str, key: &str| json::string(record, key).unwrap_or_default();
+    Installed {
+        name: name.to_string(),
+        number: json::number(build, "number"),
+        built: field(build, "timestamp"),
+        sources: json::records(record, "sourcestamps")
+            .into_iter()
+            .map(|s| Source {
+                codebase: field(s, "codebase"),
+                branch: field(s, "branch"),
+                revision: field(s, "revision"),
+            })
+            .collect(),
+        channel: field(record, "channel"),
+        version: field(record, "version"),
+        sha256: field(record, "sha256"),
+    }
 }
 
 /// `flipmeta get install`: `bundle` for a bundle install, `components` for a custom
 /// one, each holding the `build` and `sourcestamps` records of its manifest.
 pub fn parse_install(text: &str) -> Install {
     use crate::update::json;
-    let read = |name: &str, part: &str| {
-        let build = json::object(part, "build").unwrap_or("");
-        let field = |record: &str, key: &str| json::string(record, key).unwrap_or_default();
-        Installed {
-            name: name.to_string(),
-            number: json::number(build, "number"),
-            built: field(build, "timestamp"),
-            sources: json::records(part, "sourcestamps")
-                .into_iter()
-                .map(|s| Source {
-                    codebase: field(s, "codebase"),
-                    branch: field(s, "branch"),
-                    revision: field(s, "revision"),
-                })
-                .collect(),
-        }
-    };
-    let bundle = json::object(text, "bundle")
-        .map(|b| read(&json::string(b, "channel").unwrap_or_default(), b));
+    let bundle = json::object(text, "bundle").map(|b| Installed {
+        name: json::string(b, "channel").unwrap_or_default(),
+        // The bundle's channel is its name here, not an update's channel.
+        channel: String::new(),
+        version: String::new(),
+        ..read_record("", b)
+    });
     let parts = json::object(text, "components")
         .map(|c| {
-            PARTS.iter().filter_map(|name| json::object(c, name).map(|p| read(name, p))).collect()
+            PARTS
+                .iter()
+                .filter_map(|name| json::object(c, name).map(|p| read_record(name, p)))
+                .collect()
         })
         .unwrap_or_default();
-    Install { bundle, parts }
+    Install { bundle, parts, updates: Vec::new() }
 }
 
 /// The UFS the system runs from.
@@ -1739,6 +1551,18 @@ fn ufs_data_lun(host: &std::path::Path) -> Option<(String, u64)> {
         .max_by_key(|(_, size)| *size)
 }
 
+/// The disk the UFS host serves as data LUN `lun`, e.g. `/dev/sdd` for the recovery
+/// LU. The SCSI device is named `host:channel:target:lun`.
+pub fn ufs_lun_disk(lun: u32) -> Option<String> {
+    let host = fs::canonicalize(ufs_host()?).ok()?;
+    fs::read_dir("/sys/block").ok()?.flatten().find_map(|e| {
+        let dev = fs::canonicalize(e.path().join("device")).ok()?;
+        let name = dev.file_name()?.to_string_lossy().into_owned();
+        (dev.starts_with(&host) && name.rsplit(':').next()? == lun.to_string())
+            .then(|| format!("/dev/{}", e.file_name().to_string_lossy()))
+    })
+}
+
 /// The block name of the mmc device whose `type` is `kind`.
 fn mmc_disk(kind: &str) -> Option<String> {
     let block = fs::read_dir(mmc_device(kind)?.join("block")).ok()?.next()?.ok()?;
@@ -2162,6 +1986,47 @@ mod system_tests {
         assert_eq!(bundle.number, Some(15));
         assert_eq!(bundle.sources[0].codebase, "u-boot");
         assert!(parse_install("").is_empty());
+    }
+
+    /// The whole document: the install record as the installer wrote it, and beside
+    /// it the latest update of each part, from either source.
+    #[test]
+    fn updates_read_beside_the_install() {
+        let json = r#"{"usb":{"debug":true},
+            "install":{"mode":"custom","components":{
+                "boot-menu":{"build":{"builder":"falcon-bootmenu","number":82},"sourcestamps":[]},
+                "mcu-firmware":{"build":{"builder":"mcu-firmware","number":700},"sourcestamps":[]}}},
+            "updates":{
+                "mcu-firmware":{"build":{"builder":"mcu-firmware","number":786,
+                    "timestamp":"2026-12-04T21:24:39Z"},"sourcestamps":[
+                    {"codebase":"mcu-firmware","branch":"dev","revision":"61fa612c"}]},
+                "boot-menu":{"channel":"nightly","version":"20261207-71d7136",
+                    "url":"https://cdn/x/bootmenu-falcon.itb","sha256":"daa1ff70"}}}"#;
+        let install = parse_metadata(json);
+        let names: Vec<&str> = install.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["boot-menu", "mcu-firmware"]);
+        assert_eq!(install.parts[0].number, Some(82));
+        let updates: Vec<&str> = install.updates.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(updates, ["boot-menu", "mcu-firmware"], "in PARTS order");
+        let menu = &install.updates[0];
+        assert_eq!((menu.channel.as_str(), menu.version.as_str()), ("nightly", "20261207-71d7136"));
+        assert_eq!(menu.sha256, "daa1ff70");
+        assert_eq!(menu.number, None);
+        let mcu = &install.updates[1];
+        assert_eq!(mcu.number, Some(786));
+        assert_eq!(mcu.sources[0].revision, "61fa612c");
+        assert!(mcu.version.is_empty());
+        assert!(parse_metadata("{}").is_empty());
+    }
+
+    /// A machine updated after an install that left no record still has something
+    /// to say.
+    #[test]
+    fn updates_alone_are_not_empty() {
+        let install =
+            parse_metadata(r#"{"updates":{"recovery":{"channel":"nightly","version":"v"}}}"#);
+        assert!(install.bundle.is_none() && install.parts.is_empty());
+        assert!(!install.is_empty());
     }
 
     #[test]

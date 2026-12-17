@@ -25,6 +25,8 @@ use crate::pixel::Rect;
 use crate::platform::{Frame, FrameSink, InputSource};
 use crate::{FlipperKey, KeyEvent};
 
+mod sysupdate;
+
 /// Frames per second the stream is allowed to push.
 ///
 /// 30 rather than 10, because the cap quantises how long a state is visible: a
@@ -53,6 +55,11 @@ const HEADER: usize = 8;
 /// The page counts 3s of silence as no signal, so this is what bounds how soon a
 /// viewer sees a device go away.
 const HEARTBEAT: Duration = Duration::from_secs(1);
+
+/// How old, by the device's clock, a key press may arrive and still be acted on.
+/// A press sent while the link was down sits in the browser's TCP queue and lands
+/// when the link returns, by then a press nobody meant any more.
+const STALE_INPUT_MS: i32 = 1000;
 
 /// How many frames may wait to be sent. Three is enough to carry a 30ms flash
 /// through a 33ms send interval without letting a stalled viewer accumulate
@@ -102,6 +109,11 @@ struct Shared {
     last: Mutex<Option<StoredFrame>>,
     generation: AtomicU64,
     viewers: AtomicUsize,
+    /// What the device's millisecond clock counts from. Every heartbeat carries it,
+    /// and the page stamps each key event with its reading of it.
+    epoch: std::time::Instant,
+    /// Keys whose press came too late and was dropped, so their release is too.
+    dropped: Mutex<Vec<FlipperKey>>,
     /// What the panel currently has running, refreshed by the render loop.
     ///
     /// The page can remove an app, and removing one that is running is refused
@@ -123,6 +135,8 @@ struct Shared {
     /// that has just been deleted from underneath it. It clears this when it has
     /// looked again.
     apps_changed: AtomicBool,
+    /// The System Update page's readings and the run it started.
+    updates: sysupdate::Updates,
 }
 
 #[derive(Clone)]
@@ -162,11 +176,14 @@ impl RemoteView {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             viewers: AtomicUsize::new(0),
+            epoch: std::time::Instant::now(),
+            dropped: Mutex::new(Vec::new()),
             viewer_queues: Mutex::new(Vec::new()),
             last: Mutex::new(None),
             running: Mutex::new(Vec::new()),
             launch: Mutex::new(None),
             apps_changed: AtomicBool::new(false),
+            updates: sysupdate::Updates::default(),
         });
         let (tx, events) = mpsc::channel();
 
@@ -201,6 +218,12 @@ impl RemoteView {
     /// once per pass forever after.
     pub fn take_apps_changed(&self) -> bool {
         self.shared.apps_changed.swap(false, Ordering::Relaxed)
+    }
+
+    /// Debug Mode as the page set it, if it has since this was asked. Taking it
+    /// clears it; the loop turns it, since that changes rows in its menus.
+    pub fn take_debug(&self) -> Option<bool> {
+        self.shared.updates.take_debug()
     }
 
     pub fn addr(&self) -> std::net::SocketAddr {
@@ -332,6 +355,7 @@ fn serve(
     let device_page = include_str!("page.html");
     let compare_page = include_str!("compare.html");
     let apps_page = include_str!("apps.html");
+    let update_page = include_str!("update.html");
 
     match (method.as_str(), path) {
         // The panel in its device photo is the default view; the side-by-side
@@ -382,6 +406,79 @@ fn serve(
                 Some(png) => write_cached(&mut stream, "image/png", &png, 0),
                 None => write_response(&mut stream, "404 Not Found", "text/plain", b"no icon"),
             }
+        }
+        ("GET", "/update") | ("GET", "/update.html") => write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            update_page.as_bytes(),
+        ),
+        // What an update would do, and the installer builds. Each a few seconds of
+        // tools and servers, taken on this connection's thread as apps.json is.
+        ("GET", "/update/profiles.json") => {
+            let channel =
+                target.split_once("?channel=").and_then(|(_, c)| crate::ipc::percent_decode(c));
+            let body = shared.updates.profiles_json(channel.as_deref());
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        ("GET", "/update/reinstall.json") => {
+            let body = shared.updates.reinstall_json();
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        ("GET", "/update/job.json") => {
+            let body = shared.updates.job_json();
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+        }
+        // Started here and reported through job.json: a run is minutes, and a page
+        // that reloads in the middle has to find it again.
+        ("POST", "/update/run")
+        | ("POST", "/update/rollback")
+        | ("POST", "/update/reinstall")
+        | ("POST", "/update/debug") => {
+            let mut body = vec![0; content_length.min(MAX_ACTION_BODY)];
+            reader.read_exact(&mut body)?;
+            let said = String::from_utf8_lossy(&body);
+            let updates = &shared.updates;
+            let done = match path {
+                "/update/run" => match field(&said, "build").filter(|b| !b.is_empty()) {
+                    Some(b) => match b.parse() {
+                        Ok(n) => updates.start_update(Some(n)),
+                        Err(_) => Err("no such build".into()),
+                    },
+                    None => updates.start_update(None),
+                },
+                "/update/rollback" => updates.start_rollback(),
+                "/update/reinstall" => match field(&said, "url") {
+                    Some(url) => updates.start_reinstall(&url),
+                    None => Err("no build was named".into()),
+                },
+                _ => match field(&said, "on").as_deref() {
+                    Some("true") => updates.set_debug(true),
+                    Some("false") => updates.set_debug(false),
+                    _ => Err("say on or off".into()),
+                },
+            };
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                answer(&done).as_bytes(),
+            )
         }
         ("GET", "/diff") | ("GET", "/compare") => write_response(
             &mut stream,
@@ -437,22 +534,20 @@ fn serve(
                 ("/apps/run", _, Some(want)) => run_one(shared, &want),
                 _ => Err("no app was named".into()),
             };
-            let answer = match &done {
-                Ok(said) => format!("{{\"ok\":true,\"said\":\"{}\"}}", escape(said)),
-                Err(why) => format!("{{\"ok\":false,\"said\":\"{}\"}}", escape(why)),
-            };
             write_response(
                 &mut stream,
                 "200 OK",
                 "application/json; charset=utf-8",
-                answer.as_bytes(),
+                answer(&done).as_bytes(),
             )
         }
         ("POST", "/input") => {
             let mut body = vec![0; content_length.min(MAX_INPUT_BODY)];
             reader.read_exact(&mut body)?;
             if let Some(event) = parse_input(&body) {
-                let _ = tx.send(event);
+                if fresh(shared, event, input_stamp(&body)) {
+                    let _ = tx.send(event);
+                }
             }
             write_response(&mut stream, "200 OK", "text/plain", b"ok")
         }
@@ -513,19 +608,20 @@ fn apps_json() -> String {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"name\":\"{}\",\"path\":\"{}\",\"folder\":\"{}\",\"size\":\"{}\",\"runtime\":\"{}\",\"installed\":{}}}",
+                "{{\"name\":\"{}\",\"path\":\"{}\",\"folder\":\"{}\",\"size\":\"{}\",\"runtime\":\"{}\",\"installed\":{},\"icon\":\"{}\"}}",
                 escape(&offer.name),
                 escape(&offer.path),
                 escape(offer.folder()),
                 escape(&human_size(offer.size)),
                 escape(&offer.runtime),
-                offer.present(&roots)
+                offer.present(&roots),
+                escape(&offer.icon)
             ));
         }
     }
     out.push(']');
     if let Err(why) = &offered {
-        out.push_str(&format!(",\"error\":\"{}\"", escape(why)));
+        out.push_str(&format!(",\"error\":\"{}\"", escape(&why.long())));
     }
     out.push('}');
     out
@@ -644,6 +740,16 @@ fn field(body: &str, key: &str) -> Option<String> {
     }
 }
 
+/// What a POST that asked for something answers: whether it was done, and what to
+/// say about it either way.
+fn answer(done: &Result<String, String>) -> String {
+    let (ok, said) = match done {
+        Ok(said) => (true, said),
+        Err(why) => (false, why),
+    };
+    format!("{{\"ok\":{ok},\"said\":\"{}\"}}", escape(said))
+}
+
 /// A string as the body of a JSON string, without its quotes.
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -703,6 +809,39 @@ fn parse_input(body: &[u8]) -> Option<KeyEvent> {
     let key = FlipperKey::from_name(&rest[open..close])?;
     let down = text.contains("\"down\":true") || text.contains("\"down\": true");
     Some(KeyEvent { key, down })
+}
+
+/// The device clock reading a key event was stamped with, `"t"` in its body. A
+/// client that does not stamp, curl or a script, is never judged stale.
+fn input_stamp(body: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(body).ok()?;
+    let rest = &text[text.find("\"t\"")? + 3..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok().map(|t| t as u32)
+}
+
+/// The device's millisecond clock, wrapping at 2^32 as the page's copy does.
+fn clock_ms(shared: &Shared) -> u32 {
+    shared.epoch.elapsed().as_millis() as u32
+}
+
+/// Whether a key event is still wanted. A press stamped more than STALE_INPUT_MS
+/// ago is dropped, and so is the release that follows it, which would otherwise
+/// reach the loop as half a press.
+fn fresh(shared: &Shared, event: KeyEvent, stamp: Option<u32>) -> bool {
+    let mut dropped = shared.dropped.lock().unwrap_or_else(|e| e.into_inner());
+    if !event.down {
+        let Some(at) = dropped.iter().position(|k| *k == event.key) else { return true };
+        dropped.remove(at);
+        return false;
+    }
+    let late = stamp.is_some_and(|t| clock_ms(shared).wrapping_sub(t) as i32 > STALE_INPUT_MS);
+    if late {
+        eprintln!("remote         dropped a late {:?} press", event.key);
+        dropped.push(event.key);
+    }
+    !late
 }
 
 /// A static body with an explicit cache lifetime.
@@ -775,7 +914,7 @@ fn stream_frames(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result
         queue.ready.notify_all();
     }
 
-    let result = pump(&mut stream, &queue);
+    let result = pump(&mut stream, &queue, shared);
 
     shared
         .viewer_queues
@@ -789,16 +928,22 @@ fn stream_frames(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result
     result
 }
 
-/// An 8-byte header describing a zero-area region. The page ignores it; its only
-/// job is to make a vanished viewer show up as a write error.
-fn write_heartbeat(stream: &mut TcpStream) -> std::io::Result<()> {
+/// An 8-byte header describing a zero-area region, which makes a vanished viewer
+/// show up as a write error. Its x and y carry the device clock, low half and high
+/// half, which the page stamps key events with.
+fn write_heartbeat(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+    let now = clock_ms(shared);
+    let mut head = [0u8; HEADER];
+    head[..4].copy_from_slice(&now.to_le_bytes());
     write!(stream, "{:x}\r\n", HEADER)?;
-    stream.write_all(&[0u8; HEADER])?;
+    stream.write_all(&head)?;
     stream.write_all(b"\r\n")?;
     stream.flush()
 }
 
-fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>) -> std::io::Result<()> {
+fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>, shared: &Shared) -> std::io::Result<()> {
+    // The clock first, so the page can stamp a key press before anything moves.
+    write_heartbeat(stream, shared)?;
     let frame_time = Duration::from_millis(1000 / MAX_FPS);
     let mut body = Vec::new();
     // When the last frame went out, so the rate limit can be a minimum interval
@@ -824,7 +969,7 @@ fn pump(stream: &mut TcpStream, viewer: &Arc<ViewerQueue>) -> std::io::Result<()
                 // must be noticed. An empty region does both: the page skips it,
                 // and a dead socket surfaces here as a write error.
                 drop(queue);
-                write_heartbeat(stream)?;
+                write_heartbeat(stream, shared)?;
                 queue = viewer.frames.lock().unwrap_or_else(|e| e.into_inner());
             }
         }

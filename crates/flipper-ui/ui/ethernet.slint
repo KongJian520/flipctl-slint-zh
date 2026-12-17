@@ -57,6 +57,8 @@ export struct EthLink {
 }
 
 component EthCard inherits Rectangle {
+    // From the catalogue: the pill below is measured from these words.
+    in property <string> disconnected_text: "Disconnected";
     in property <EthLink> link;
     in property <bool> selected;
 
@@ -91,7 +93,7 @@ component EthCard inherits Rectangle {
     speed_ref := Text { visible: false; text: root.link.speed; font-size: 16px; font-family: "FlipCTL Title"; }
     rx_ref := Text { visible: false; text: root.link.rx; font-size: 16px; font-family: "FlipCTL Title"; }
     tx_ref := Text { visible: false; text: root.link.tx; font-size: 16px; font-family: "FlipCTL Title"; }
-    disc_ref := Text { visible: false; text: "Disconnected"; font-size: 16px; font-family: "FlipCTL Title"; }
+    disc_ref := Text { visible: false; text: root.disconnected_text; font-size: 16px; font-family: "FlipCTL Title"; }
     name_ref := Text { visible: false; text: root.link.name; font-size: 16px; font-family: "FlipCTL RowActive"; }
 
     property <length> right_edge: root.width - FlipperTheme.eth_status_pad_r;
@@ -148,7 +150,7 @@ component EthCard inherits Rectangle {
     if !root.link.connected: Text {
         x: root.cluster_left;
         y: FlipperTheme.eth_info_draw_y;
-        text: "Disconnected";
+        text: root.disconnected_text;
         font-size: 16px;
         font-family: "FlipCTL Title";
         color: root.fg;
@@ -437,6 +439,7 @@ component EthDetail inherits Rectangle {
 }
 
 export component EthernetBody inherits Rectangle {
+    in property <string> disconnected_text: "Disconnected";
     in property <[EthLink]> links;
     in property <int> selected;
     in property <string> breadcrumb;
@@ -482,6 +485,7 @@ export component EthernetBody inherits Rectangle {
     // the rest down by its extra 12px. Slint has no running total, so the offset is
     // written out for the three the page can hold.
     for link[i] in root.links: EthCard {
+        disconnected_text: root.disconnected_text;
         x: FlipperTheme.eth_x;
         y: FlipperTheme.eth_y + (
             i == 0 ? 0px

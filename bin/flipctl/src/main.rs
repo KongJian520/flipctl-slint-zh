@@ -10,45 +10,11 @@
 
 use std::process::ExitCode;
 
-/// Where the chosen language is remembered.
-///
-/// `~/.config/flipctl/lang` rather than `/etc`: the unit runs as `user`, so /etc is
-/// not ours to write, and /home is the one subvolume every profile shares — the
-/// choice survives a factory reset and follows the person, not the profile.
-fn language_path() -> std::path::PathBuf {
-    flipper_ui::app::xdg_home("XDG_CONFIG_HOME", ".config").join("flipctl/lang")
-}
-
-/// Remember `id` as the language to start in. A failure is logged and not fatal: the
-/// panel is already drawing that language, and losing the preference is not worth a
-/// dialog in front of it.
-fn save_language(id: &str) {
-    let path = language_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&path, format!("{id}\n")) {
-        eprintln!("language       not remembered: {e}");
-    }
-}
-
-fn load_language() -> Option<String> {
-    let text = std::fs::read_to_string(language_path()).ok()?;
-    let id = text.trim();
-    (!id.is_empty()).then(|| id.to_string())
-}
-
 fn main() -> ExitCode {
-    // The panel's language, from the environment for now. The Settings row that will
-    // write it and re-apply the current screen is the next step; until then a restart
-    // with FLIPCTL_LANG=en is how the other language is seen.
-    // The environment wins, then what the Settings row last wrote, then the build's
-    // default. The environment stays because it is how a translated screenshot gets
-    // taken without changing what the device will do next time.
-    // The panel's own default, which the library does not presume: a build whose
-    // faces carry Chinese starts in Chinese when nothing says otherwise.
+    // The panel speaks Chinese unless told otherwise. The library defaults to the
+    // source language so the golden renders read English; the binary picks.
     flipper_ui::strings::set_locale("zh-Hans");
-    if let Some(id) = std::env::var("FLIPCTL_LANG").ok().or_else(load_language) {
+    if let Ok(id) = std::env::var("FLIPCTL_LANG") {
         if !flipper_ui::strings::set_locale(&id) {
             eprintln!("language       `{id}` is not a locale in this build");
         }
@@ -70,6 +36,9 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("sd-modes") {
         return sd_modes();
+    }
+    if args.first().map(String::as_str) == Some("sim-sel") {
+        return sim_sel(args.get(1).map(String::as_str));
     }
 
     let result = if has("--panel") || has("--headless") || has("--wayland") {
@@ -131,6 +100,33 @@ fn sd_modes() -> ExitCode {
     }
 }
 
+/// `flipctl sim-sel [physical|esim]`: which card the board's SIM selector has the M.2
+/// modem on, or put it on one. The 5G Modem app runs it through sudo, since only
+/// root may open the SoC's GPIO chips.
+fn sim_sel(to: Option<&str>) -> ExitCode {
+    use flipper_ui::simsel::{self, Card};
+    let Some(to) = to else {
+        return match simsel::read_here() {
+            Some(card) => {
+                println!("{}", card.word());
+                ExitCode::SUCCESS
+            }
+            None => ExitCode::FAILURE,
+        };
+    };
+    let Some(card) = Card::from_word(to) else {
+        eprintln!("usage: flipctl sim-sel [physical|esim]");
+        return ExitCode::from(2);
+    };
+    match simsel::set_here(card) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("flipctl: sim-sel: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `flipctl open FILE`: the desktop side of the hand-off.
 ///
 /// Exit 0 when the app is on the panel, 1 when flipctl refused, 2 when nothing is
@@ -172,12 +168,16 @@ const USAGE: &str = "\
 usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
        flipctl open FILE
        flipctl sd-modes
+       flipctl sim-sel [physical|esim]
 
   open FILE      put an AppImage on the panel through the running flipctl, which
                  is what a bundle's AppRun does when a desktop starts it
   sd-modes       what the SD card supports and has selected: speeds, power
                  limit, current, command system. Asks the card with CMD6 in
                  check mode, which needs root
+  sim-sel        which card the board's SIM selector puts the M.2 modem on, or
+                 move it to one. Needs root; the modem reads the card again
+                 only when it restarts
 
   --panel        drive the real 256x144 SPI panel and its buttons
   --wayland      present to the compositor that owns the panel, and take its keys
@@ -198,9 +198,12 @@ usage: flipctl [--panel [--kms-device PATH]] [--png PATH]
                  shows by default
   --assets DIR   where device.png lives (default: crates/flipper-ui/assets/remote)
   --png PATH     render one frame headlessly and write an 8-bit greyscale PNG
-  --screen NAME  with --png, render a menu level: main, network, settings or leds;
-                 a detail screen by name (system, ethernet, routing, disk,
-                 battery, modem, update); or manager and manager-info
+  --screen NAME  with --png, render a menu level: main, network, settings,
+                 power, haptics, system-menu or leds; a detail screen by name
+                 (system, ethernet, routing, disk, battery, modem, update);
+                 manager and manager-info; or the Desktop Computer and Basic
+                 home screens, desktop (--select is the animation frame) and
+                 basic (--select 1 shows the bubble, 2 with the mouth open)
   --select N     with --screen, which row is selected
   --modal        with --png, draw the airplane-block dialog over the screen
   --press SLOT   with --png, draw soft slot SLOT in its pressed state. The real
@@ -214,13 +217,10 @@ Switches read from the environment, all off unless set:
 #[cfg(feature = "slint")]
 mod demo {
     use flipper_ui::leds::Group;
+    use flipper_ui::net_leds::Param;
     use flipper_ui::ui::{ListItem, Root};
 
     pub fn labels(list: &[&str]) -> slint::ModelRc<slint::SharedString> {
-        // Every soft-key strip in the panel comes through here, so an id in one of
-        // the label arrays below is translated once, at the boundary, and a label
-        // that is a value rather than an id (a channel name, an app's own words)
-        // comes back as itself.
         slint::ModelRc::new(slint::VecModel::from(
             list.iter()
                 .map(|s| slint::SharedString::from(flipper_ui::strings::t(s)))
@@ -235,11 +235,20 @@ mod demo {
         apply_menu(&screen, &MAIN, &flipper_ui::net::Net::default());
         screen.set_real_frame(true);
         screen.set_idle_buttons(labels(&IDLE_LABELS));
-        // The idle screen's captions, once: nothing about them changes at runtime.
-        screen.set_idle_label_temperature(flipper_ui::strings::t("idle.temperature").into());
-        screen.set_idle_label_power_flow(flipper_ui::strings::t("idle.power_flow").into());
-        screen.set_idle_label_profile(flipper_ui::strings::t("idle.profile").into());
-        screen.set_idle_label_hostname(flipper_ui::strings::t("idle.hostname").into());
+        // The idle screen's captions and the other words that live inside a body's
+        // own literals. Set once; none of these screens is where the language row is.
+        screen.set_idle_label_temperature(flipper_ui::strings::t("Temperature").into());
+        screen.set_idle_label_power_flow(flipper_ui::strings::t("Power flow").into());
+        screen.set_idle_label_profile(flipper_ui::strings::t("Profile:").into());
+        screen.set_idle_label_hostname(flipper_ui::strings::t("Hostname:").into());
+        screen.set_idle_label_cpu_temp(flipper_ui::strings::t("CPU Temp").into());
+        screen.set_idle_label_power_usage(flipper_ui::strings::t("Power usage").into());
+        screen.set_eth_disconnected(flipper_ui::strings::t("Disconnected").into());
+        screen.set_kb_discard_question(flipper_ui::strings::t("Discard changes?").into());
+        screen.set_kb_discard_detail(
+            flipper_ui::strings::t("Your text won't be saved.").into(),
+        );
+        screen.set_switch_kill(flipper_ui::strings::t("Kill").into());
         screen.set_menu_buttons(labels(&SOFT_LABELS));
         screen
     }
@@ -252,7 +261,7 @@ mod demo {
     /// text protocol without any new field. The matching happens here rather than
     /// in Slint, which has no string predicates.
     ///
-    /// Returns (0, status) for a plain status, (1, "state.on"/"state.off") for the toggle whose
+    /// Returns (0, status) for a plain status, (1, "ON"/"OFF") for the toggle whose
     /// chevrons hold still, and (2, inner) for any other bracketed value.
     pub fn chevrons_of(status: &str) -> (i32, String) {
         if status == "< ON >" || status == "< OFF >" {
@@ -275,14 +284,12 @@ mod demo {
     /// SubMenuScene derives its trail from the scene stack rather than storing it,
     /// so a nested screen shows the whole path it was reached by.
     pub fn crumb(stack: &[(&'static Menu, i32, i32)], leaf: &str) -> String {
-        let leaf = flipper_ui::strings::t(leaf);
-        let mut parts: Vec<&str> =
-            stack
+        let mut parts: Vec<&str> = stack
             .iter()
             .map(|(m, _, _)| flipper_ui::strings::t(m.title))
             .filter(|t| !t.is_empty())
             .collect();
-        parts.push(leaf);
+        parts.push(flipper_ui::strings::t(leaf));
         format!("> {}", parts.join(" > "))
     }
 
@@ -302,6 +309,29 @@ mod demo {
         }
     }
 
+    /// What a row is called. The profile's own row takes the booted profile's kind,
+    /// which a clone or a kept build shares with the profile it came from; one of no
+    /// kind keeps the row's own label, as the prototype's menu.js does.
+    pub fn label(row: &Row) -> &'static str {
+        let words = if !matches!(row.act, Act::Profile) {
+            row.label
+        } else {
+            match profile_kind() {
+                "media" => "TV Media Box",
+                "router" => "Router",
+                "basic" => "Basic",
+                _ => row.label,
+            }
+        };
+        flipper_ui::strings::t(words)
+    }
+
+    /// The booted profile's kind, read once.
+    fn profile_kind() -> &'static str {
+        static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        KIND.get_or_init(|| flipper_ui::boot::icon_key(&flipper_ui::status::booted_profile(), ""))
+    }
+
     /// The rows of `menu` this machine has: everything, less what it cannot do.
     ///
     /// A machine with no `list-profiles` has no profiles to boot into, and one with no
@@ -309,30 +339,112 @@ mod demo {
     /// opens an empty screen, or a list whose every row fails to start, is worse than
     /// no entry. Filtered in one place so the keys and the drawing agree: they index
     /// the same list.
+    ///
+    /// The `5G Modem` row is one entry per modem when there are several, and one
+    /// entry when there is one or none.
     pub fn rows(menu: &'static Menu) -> Vec<&'static Row> {
+        let modems = || modem_entries().len();
         menu.rows
             .iter()
             .filter(|r| match r.act {
                 Act::Boot => flipper_ui::boot::available(),
+                // Basic has nothing of its own to open there
+                Act::Profile => profile_kind() != "basic",
                 Act::Apps | Act::Manager => can_host_apps(),
-                Act::Flipctl2 => flipper_ui::old_flipctl_loader::available(),
-                Act::Sub(m) if std::ptr::eq(m, &LEDS) => flipper_ui::leds::available(),
+                Act::Flipctl2 => {
+                    flipper_ui::settings::debug_mode()
+                        && flipper_ui::old_flipctl_loader::available()
+                }
+                Act::Sub(m) if std::ptr::eq(m, &LEDS) || std::ptr::eq(m, &HAPTICS) => {
+                    flipper_ui::leds::available()
+                }
+                Act::Anim(_)
+                | Act::AnimReset
+                | Act::Reboot
+                | Act::Shutdown
+                | Act::Detail(Detail::Update) => flipper_ui::settings::debug_mode(),
                 _ => true,
+            })
+            .flat_map(|r| {
+                std::iter::repeat_n(r, if matches!(r.stat, Stat::Modem) { modems() } else { 1 })
             })
             .collect()
     }
 
+    /// The Network menu's `5G Modem` entries, from what ModemManager last said.
+    ///
+    /// Held between calls: `rows` asks on every pass of the render loop, and each
+    /// answer is a copy of every modem and a walk of /sys/class/rfkill. Worked out
+    /// again when ModemManager says something new, and otherwise once a second for
+    /// the radio switch, as the status bar reads sysfs.
+    pub fn modem_entries() -> Vec<flipper_ui::modem::Entry> {
+        type Held = Option<(u64, std::time::Instant, Vec<flipper_ui::modem::Entry>)>;
+        thread_local! {
+            static HELD: std::cell::RefCell<Held> = const { std::cell::RefCell::new(None) };
+        }
+        let generation = flipper_ui::mm::generation();
+        HELD.with_borrow_mut(|held| match held {
+            Some((at, read, entries))
+                if *at == generation && read.elapsed() < std::time::Duration::from_secs(1) =>
+            {
+                entries.clone()
+            }
+            _ => {
+                let entries = flipper_ui::modem::entries(
+                    &flipper_ui::mm::modems(),
+                    flipper_ui::mm::m2_blocked(),
+                );
+                *held = Some((generation, std::time::Instant::now(), entries.clone()));
+                entries
+            }
+        })
+    }
+
+    /// Which modem the `5G Modem` row at `selected` opens: the entry's port name,
+    /// or empty when there is no modem. Counted among the `5G Modem` rows above it,
+    /// the same order `apply_menu` names them in.
+    pub fn modem_key(visible: &[&'static Row], selected: i32) -> String {
+        let nth = visible
+            .iter()
+            .take(selected.max(0) as usize)
+            .filter(|r| matches!(r.stat, Stat::Modem))
+            .count();
+        modem_entries().get(nth).map(|e| e.key.clone()).unwrap_or_default()
+    }
+
     pub fn apply_menu(screen: &Root, menu: &'static Menu, net: &flipper_ui::net::Net) {
+        let modems = modem_entries();
+        let mut nth_modem = 0;
+        let scrolls = rows(menu).len() > flipper_ui::theme::count::LIST_VISIBLE_ROWS as usize;
         let items: Vec<ListItem> = rows(menu)
             .iter()
             .map(|r| {
-                let status = row_status(&r.stat, net);
+                // A menu row is a place, not an app: nothing runs it, so the tag is
+                // empty, except on a `5G Modem` entry among several, where it says
+                // which port the modem is in.
+                let (tag, status) = if matches!(r.stat, Stat::Modem) {
+                    nth_modem += 1;
+                    let (tag, status) = modems
+                        .get(nth_modem - 1)
+                        .map(|e| (e.tag.clone(), e.status.clone()))
+                        .unwrap_or_default();
+                    // Airplane Mode is what blocks the row, so it says that first.
+                    (tag, if net.airplane { "Airplane Mode".into() } else { status })
+                } else {
+                    (String::new(), row_status(&r.stat, net))
+                };
                 let (chevrons, value) = chevrons_of(&status);
                 let (at_start, at_end) = row_ends(&r.stat);
+                let status = if chevrons == 0 {
+                    let room =
+                        flipper_ui::layout::menu_status_room(label(r), &tag, r.icon > 0, scrolls);
+                    flipper_ui::layout::menu_status(&status, room)
+                } else {
+                    status
+                };
                 ListItem {
-                    label: flipper_ui::strings::t(r.label).into(),
-                    // A menu row is a place, not an app: nothing runs it.
-                    tag: Default::default(),
+                    label: label(r).into(),
+                    tag: tag.as_str().into(),
                     status: flipper_ui::strings::t(&status).into(),
                     icon: r.icon,
                     picture: Default::default(),
@@ -352,20 +464,65 @@ mod demo {
         screen.set_items(slint::ModelRc::new(slint::VecModel::from(items)));
         // The main menu's title is empty, which is also how MenuBody knows to use
         // the higher container anchor and draw no trail.
-        screen.set_breadcrumb(
-            if menu.title.is_empty() {
+        screen.set_breadcrumb(menu_trail(menu).as_str().into());
+        // Desktop's row heads the main menu as a card (Figma 7047:240431). Its line
+        // comes from the loop's HDMI watch and keeps its last value in between.
+        let head = std::ptr::eq(menu, &MAIN)
+            && profile_kind() == "desktop"
+            && rows(menu).first().is_some_and(|r| matches!(r.act, Act::Profile));
+        screen.set_menu_head_card(head);
+    }
+
+    /// The Desktop card's line: the HDMI or DP mode, or that nothing is plugged in.
+    /// Opens the DRM devices, so it runs on a watch, not on the render loop.
+    pub fn hdmi_info() -> String {
+        #[cfg(feature = "device")]
+        if let Some(mode) = flipper_ui::kms::external_mode() {
+            return mode;
+        }
+        "Waiting for connection...".into()
+    }
+
+    /// "> Settings > Power": every title from the main menu down to this one.
+    pub fn menu_trail(menu: &'static Menu) -> String {
+        fn path(from: &'static Menu, to: &'static Menu, out: &mut Vec<&'static str>) -> bool {
+            if std::ptr::eq(from, to) {
+                return true;
+            }
+            for row in from.rows {
+                if let Act::Sub(next) = row.act {
+                    out.push(next.title);
+                    if path(next, to, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+            }
+            false
+        }
+        let mut parts = Vec::new();
+        // Every part is translated here: this is the only place a trail becomes a
+        // string, so it is the seam for the whole breadcrumb.
+        if menu.title.is_empty() || !path(&MAIN, menu, &mut parts) {
+            return if menu.title.is_empty() {
                 String::new()
             } else {
                 format!("> {}", flipper_ui::strings::t(menu.title))
-            }
-                .as_str()
-                .into(),
-        );
+            };
+        }
+        format!(
+            "> {}",
+            parts
+                .iter()
+                .map(|p| flipper_ui::strings::t(p))
+                .collect::<Vec<_>>()
+                .join(" > ")
+        )
     }
 
-    /// The idle screen's soft keys. desktop.js puts "Menu" in slot 1, whose key is
-    /// `view`, and the boot target's shortcut on the right in slot 4, `run`.
-    pub const IDLE_LABELS: [&str; 5] = ["", "idle.menu", "", "", "idle.desktop"];
+    /// The idle screen's soft keys: none. Ok opens the menu, where desktop.js also
+    /// had Menu on slot 1 and its boot target's shortcut on slot 4.
+    pub const IDLE_LABELS: [&str; 5] = ["", "", "", "", ""];
 
     /// What activating a row does.
     ///
@@ -380,6 +537,9 @@ mod demo {
         /// Flip airplane mode. Responds to left, right and ok alike, because the
         /// prototype routes all three into `onToggle`.
         Airplane,
+        /// Flip debug mode, which shows Testing in the main menu and Reinstall
+        /// Flipper OS under Settings. Saved, so it survives a reboot.
+        DebugMode,
         /// The app list, which this binary discovers at startup rather than
         /// declaring in the table.
         Apps,
@@ -402,18 +562,20 @@ mod demo {
         UsbPower,
         /// One LED group's brightness, which left and right step.
         Led(Group),
-        /// Step to the next language the build carries, and remember it.
-        Language,
+        /// One timing of the network LEDs' animation, which left and right step.
+        Anim(Param),
+        /// Every animation timing back to its default.
+        AnimReset,
         /// Hand the panel to the flipctl2 prototype: stop this build, start the
         /// browser that draws that one. There is no way back from the panel,
         /// which is what makes it a testing row rather than a menu entry.
         Flipctl2,
-        /// A scene the prototype has and this port does not. Named so the dialog
-        /// can say which one, rather than the row silently doing nothing.
+        /// A row with nothing behind it yet. It says so, with its own name, rather
+        /// than silently doing nothing.
         Unported,
-        /// The prototype has no factory for this row either, so pressing it is a
-        /// no-op there too. Kept distinct from `Unported`: nothing is missing.
-        Nothing,
+        /// The booted profile's own row, named for the profile (see [`label`]).
+        /// Nothing behind it yet in any of them, so it says so as `Unported` does.
+        Profile,
     }
 
     /// Which detail screen a row opens.
@@ -438,14 +600,14 @@ mod demo {
         /// The breadcrumb crumb, which is also the screen's name.
         pub fn title(self) -> &'static str {
             match self {
-                Detail::System => "menu.settings.system",
-                Detail::Ethernet => "menu.network.ethernet",
-                Detail::Routing => "menu.network.routing",
-                Detail::Disk => "menu.settings.disk",
-                Detail::Battery => "menu.settings.battery",
-                Detail::Modem => "menu.network.modem",
-                Detail::Update => "menu.settings.reinstall",
-                Detail::Profile => "menu.settings.update",
+                Detail::System => "System Info",
+                Detail::Ethernet => "Ethernet",
+                Detail::Routing => "Routing Info",
+                Detail::Disk => "Disk Info",
+                Detail::Battery => "Battery Info",
+                Detail::Modem => "5G Modem",
+                Detail::Update => "Reinstall Flipper OS",
+                Detail::Profile => "Update Flipper OS",
                 Detail::Revisions => "Software Revisions",
             }
         }
@@ -460,16 +622,23 @@ mod demo {
         None,
         /// `< ON >` / `< OFF >`, which MenuLine renders with chevrons.
         Airplane,
-        /// OFF when the radio is off, else the SSID, else "state.not_connected".
+        /// OFF when the radio is off, else the SSID, else "Not connected".
         Wifi,
-        /// "menu.network.airplane" while that is what blocks the row.
-        ModemBlocked,
+        /// "Connected" with a cable in a port, "Connected (USB)" with only the USB
+        /// gadget up, else "Not connected", as the status bar tells them apart.
+        Ethernet,
+        /// What a `5G Modem` entry's modem is doing. One row in the table stands for
+        /// one entry per modem: `rows` repeats it and `apply_menu` names each, from
+        /// `flipper_ui::modem::entries`.
+        Modem,
         /// The capability set the USB-C port is offering.
         UsbPower,
         /// An LED group's brightness, between chevrons.
         Led(Group),
-        /// The panel's language, between chevrons: the locale's own name.
-        Language,
+        /// An animation timing, between chevrons.
+        Anim(Param),
+        /// `< ON >` / `< OFF >` for debug mode.
+        DebugMode,
     }
 
     pub struct Row {
@@ -495,13 +664,13 @@ mod demo {
     /// mode leads because it gates the two rows below it.
     #[rustfmt::skip]
     pub static NETWORK: Menu = Menu {
-        title: "menu.main.network",
+        title: "Network",
         rows: &[
-            Row { label: "menu.network.airplane", icon: 9, frames: 10, stat: Stat::Airplane, act: Act::Airplane },
-            Row { label: "menu.network.routing", icon: 10, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Routing) },
-            Row { label: "menu.network.modem", icon: 11, frames: 1, stat: Stat::ModemBlocked, act: Act::Detail(Detail::Modem) },
-            Row { label: "menu.network.wifi", icon: 12, frames: 1, stat: Stat::Wifi, act: Act::Wifi },
-            Row { label: "menu.network.ethernet", icon: 13, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Ethernet) },
+            Row { label: "Airplane Mode", icon: 9, frames: 10, stat: Stat::Airplane, act: Act::Airplane },
+            Row { label: "Routing Info", icon: 10, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Routing) },
+            Row { label: "5G Modem", icon: 11, frames: 1, stat: Stat::Modem, act: Act::Detail(Detail::Modem) },
+            Row { label: "Wi-Fi", icon: 12, frames: 1, stat: Stat::Wifi, act: Act::Wifi },
+            Row { label: "Ethernet", icon: 13, frames: 1, stat: Stat::Ethernet, act: Act::Detail(Detail::Ethernet) },
         ],
     };
 
@@ -509,7 +678,7 @@ mod demo {
     ///
     /// No icons: unlike `networkMenu`, that function sets no icon map, so every
     /// row here is label-only and the label starts where the icon would end.
-    /// "menu.settings.system" has no factory in the prototype either.
+    /// "System Info" has no factory in the prototype either.
     /// Whether a submenu is one the app switcher tracks.
     ///
     /// Network and Settings, which is what the prototype marks as apps: they are
@@ -524,33 +693,68 @@ mod demo {
         [&NETWORK, &SETTINGS].into_iter().find(|menu| menu.title == title)
     }
 
+    /// Settings in the MCU's categories (Figma 6553:228879). Display and About have
+    /// nothing on this side yet and say so when opened.
     #[rustfmt::skip]
     pub static SETTINGS: Menu = Menu {
-        title: "menu.main.settings",
+        title: "Settings",
         rows: &[
-            Row { label: "menu.settings.system", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
-            Row { label: "menu.settings.language", icon: 0, frames: 1, stat: Stat::Language, act: Act::Language },
-            Row { label: "menu.settings.battery", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Battery) },
-            Row { label: "menu.settings.usbc1", icon: 0, frames: 1, stat: Stat::UsbPower, act: Act::UsbPower },
-            Row { label: "menu.settings.led", icon: 0, frames: 1, stat: Stat::None, act: Act::Sub(&LEDS) },
-            Row { label: "menu.settings.disk", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
-            Row { label: "menu.settings.apps", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
-            Row { label: "menu.settings.profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
-            Row { label: "menu.settings.update", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
-            Row { label: "menu.settings.reinstall", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
-            Row { label: "menu.settings.reboot", icon: 0, frames: 1, stat: Stat::None, act: Act::Reboot },
-            Row { label: "menu.settings.shutdown", icon: 0, frames: 1, stat: Stat::None, act: Act::Shutdown },
+            Row { label: "Display", icon: 15, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "Power", icon: 16, frames: 1, stat: Stat::None, act: Act::Sub(&POWER) },
+            Row { label: "Haptics & LEDs", icon: 17, frames: 1, stat: Stat::None, act: Act::Sub(&HAPTICS) },
+            Row { label: "System", icon: 18, frames: 1, stat: Stat::None, act: Act::Sub(&SYSTEM) },
+            Row { label: "About", icon: 19, frames: 1, stat: Stat::None, act: Act::Unported },
+            Row { label: "App Manager", icon: 0, frames: 1, stat: Stat::None, act: Act::Manager },
         ],
     };
 
-    /// The brightness of each LED group the MCU drives. The prototype has none.
+    #[rustfmt::skip]
+    pub static POWER: Menu = Menu {
+        title: "Power",
+        rows: &[
+            Row { label: "Battery Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Battery) },
+            Row { label: "USB-C1 Power Out", icon: 0, frames: 1, stat: Stat::UsbPower, act: Act::UsbPower },
+        ],
+    };
+
+    #[rustfmt::skip]
+    pub static HAPTICS: Menu = Menu {
+        title: "Haptics & LEDs",
+        rows: &[
+            Row { label: "LED Brightness", icon: 0, frames: 1, stat: Stat::None, act: Act::Sub(&LEDS) },
+        ],
+    };
+
+    /// Reboot and Shutdown only in Debug Mode: the power button does both.
+    #[rustfmt::skip]
+    pub static SYSTEM: Menu = Menu {
+        title: "System",
+        rows: &[
+            Row { label: "System Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::System) },
+            Row { label: "Disk Info", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Disk) },
+            Row { label: "OS Profiles", icon: 0, frames: 1, stat: Stat::None, act: Act::Boot },
+            Row { label: "Update Flipper OS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Profile) },
+            Row { label: "Reinstall Flipper OS", icon: 0, frames: 1, stat: Stat::None, act: Act::Detail(Detail::Update) },
+            Row { label: "Debug Mode", icon: 0, frames: 1, stat: Stat::DebugMode, act: Act::DebugMode },
+            Row { label: "Reboot", icon: 0, frames: 1, stat: Stat::None, act: Act::Reboot },
+            Row { label: "Shutdown", icon: 0, frames: 1, stat: Stat::None, act: Act::Shutdown },
+        ],
+    };
+
+    /// The brightness of the MCU's Link and Power LED groups. The prototype has none.
+    /// Debug mode adds the network LEDs' animation timings.
     #[rustfmt::skip]
     pub static LEDS: Menu = Menu {
-        title: "menu.settings.led",
+        title: "LED Brightness",
         rows: &[
-            Row { label: "led.link", icon: 0, frames: 1, stat: Stat::Led(Group::Link), act: Act::Led(Group::Link) },
-            Row { label: "led.power", icon: 0, frames: 1, stat: Stat::Led(Group::Power), act: Act::Led(Group::Power) },
-            Row { label: "led.wattmeter", icon: 0, frames: 1, stat: Stat::Led(Group::Wattmeter), act: Act::Led(Group::Wattmeter) },
+            Row { label: "Link", icon: 0, frames: 1, stat: Stat::Led(Group::Link), act: Act::Led(Group::Link) },
+            Row { label: "Power", icon: 0, frames: 1, stat: Stat::Led(Group::Power), act: Act::Led(Group::Power) },
+            Row { label: "Fade In", icon: 0, frames: 1, stat: Stat::Anim(Param::FadeIn), act: Act::Anim(Param::FadeIn) },
+            Row { label: "Breathe", icon: 0, frames: 1, stat: Stat::Anim(Param::Breathe), act: Act::Anim(Param::Breathe) },
+            Row { label: "Floor", icon: 0, frames: 1, stat: Stat::Anim(Param::Floor), act: Act::Anim(Param::Floor) },
+            Row { label: "Solid", icon: 0, frames: 1, stat: Stat::Anim(Param::Solid), act: Act::Anim(Param::Solid) },
+            Row { label: "Fade Out", icon: 0, frames: 1, stat: Stat::Anim(Param::FadeOut), act: Act::Anim(Param::FadeOut) },
+            Row { label: "Reset to Defaults", icon: 0, frames: 1, stat: Stat::None, act: Act::AnimReset },
         ],
     };
 
@@ -572,12 +776,12 @@ mod demo {
     pub static MAIN: Menu = Menu {
         title: "",
         rows: &[
-            Row { label: "menu.main.desktop", icon: 1, frames: 1, stat: Stat::None, act: Act::Unported },
-            Row { label: "menu.main.apps", icon: 3, frames: 9, stat: Stat::None, act: Act::Apps },
-            Row { label: "menu.main.files", icon: 4, frames: 10, stat: Stat::None, act: Act::Nothing },
-            Row { label: "menu.main.network", icon: 5, frames: 10, stat: Stat::None, act: Act::Sub(&NETWORK) },
-            Row { label: "menu.main.prototype", icon: 6, frames: 9, stat: Stat::None, act: Act::Flipctl2 },
-            Row { label: "menu.main.settings", icon: 7, frames: 10, stat: Stat::None, act: Act::Sub(&SETTINGS) },
+            Row { label: "Desktop Computer", icon: 1, frames: 1, stat: Stat::None, act: Act::Profile },
+            Row { label: "Apps", icon: 3, frames: 9, stat: Stat::None, act: Act::Apps },
+            Row { label: "Files", icon: 4, frames: 10, stat: Stat::None, act: Act::Unported },
+            Row { label: "Network", icon: 5, frames: 10, stat: Stat::None, act: Act::Sub(&NETWORK) },
+            Row { label: "Testing", icon: 6, frames: 9, stat: Stat::None, act: Act::Flipctl2 },
+            Row { label: "Settings", icon: 7, frames: 10, stat: Stat::None, act: Act::Sub(&SETTINGS) },
         ],
     };
 
@@ -585,39 +789,43 @@ mod demo {
     ///
     /// Transcribed from the three `statusProvider` closures in networkMenu.
     pub fn row_status(stat: &Stat, net: &flipper_ui::net::Net) -> String {
+        flipper_ui::strings::t(&row_status_raw(stat, net)).to_string()
+    }
+
+    fn row_status_raw(stat: &Stat, net: &flipper_ui::net::Net) -> String {
         match stat {
             Stat::None => String::new(),
             // MenuLine keys its chevron layout off this exact string.
-            Stat::Airplane => {
-                let (on, off) = (flipper_ui::strings::t("state.on"), flipper_ui::strings::t("state.off"));
-                if net.airplane { format!("< {on} >") } else { format!("< {off} >") }
+            Stat::Airplane => if net.airplane { "< ON >" } else { "< OFF >" }.into(),
+            Stat::DebugMode => {
+                if flipper_ui::settings::debug_mode() { "< ON >" } else { "< OFF >" }.into()
+            }
+            Stat::Ethernet => match flipper_ui::status::ethernet() {
+                flipper_ui::Ethernet::Real => "Connected".into(),
+                flipper_ui::Ethernet::Usb => "Connected (USB)".into(),
+                flipper_ui::Ethernet::Down => "Not connected".into(),
             },
             Stat::Wifi => {
                 if !net.wifi_enabled {
-                    flipper_ui::strings::t("state.off").into()
+                    "OFF".into()
                 } else if !net.wifi_connected {
-                    flipper_ui::strings::t("state.not_connected").into()
+                    "Not connected".into()
                 } else if net.ssid.is_empty() {
-                    flipper_ui::strings::t("state.connected").into()
+                    "Connected".into()
                 } else {
                     net.ssid.clone()
                 }
             }
-            Stat::ModemBlocked => {
-                if net.airplane {
-                    flipper_ui::strings::t("menu.network.airplane").into()
-                } else {
-                    String::new()
-                }
-            }
+            // Each entry's own, set by apply_menu.
+            Stat::Modem => String::new(),
             Stat::UsbPower => flipper_ui::usb_pd::Port::read()
                 .filter(|p| p.powering())
                 .and_then(|p| p.sets.get(p.selected).map(|s| s.short()))
                 .unwrap_or_default(),
-            Stat::Language => format!("< {} >", flipper_ui::strings::locale().name),
             Stat::Led(group) => flipper_ui::leds::read(*group)
                 .map(|v| format!("< {} >", flipper_ui::leds::label(v)))
                 .unwrap_or_default(),
+            Stat::Anim(p) => format!("< {} >", flipper_ui::net_leds::label(*p)),
         }
     }
 
@@ -629,6 +837,7 @@ mod demo {
                 Some(v) => (v == 0, v == u8::MAX),
                 None => (false, false),
             },
+            Stat::Anim(p) => flipper_ui::net_leds::ends(*p),
             _ => (false, false),
         }
     }
@@ -641,6 +850,15 @@ mod demo {
     /// The main menu shows none, matching the prototype: its MenuScene has no
     /// button bar at all, and only its power-off modal puts anything there.
     pub const SOFT_LABELS: [&str; 5] = ["", "", "", "", ""];
+
+    /// A menu's soft keys with `row` selected: Play on an LED animation timing,
+    /// which shows the effect it adjusts, and none elsewhere.
+    pub fn menu_labels(row: Option<&Row>) -> [&'static str; 5] {
+        match row.map(|r| &r.act) {
+            Some(Act::Anim(_)) => ["", "", "", "", "Play"],
+            _ => SOFT_LABELS,
+        }
+    }
 }
 
 /// The five detail screens: their pollers and their row builders.
@@ -653,22 +871,19 @@ mod detail {
     use std::time::Duration;
 
     use flipper_ui::boot;
+    use flipper_ui::component;
     use flipper_ui::profile_update::{self, Listing, Offer, Profile, Step};
-    use flipper_ui::sysinfo::{self, Battery, Disk, Modem, Route, System};
+    use flipper_ui::sysinfo::{self, Battery, Disk, Route, System};
     use flipper_ui::ui::DetailRow;
-    use flipper_ui::update::{self, Channel, Image};
+    use flipper_ui::update::{self, Image};
     use flipper_ui::watch::Watch;
 
     use super::demo::Detail;
 
-    /// QMI control device for the cell-identity calls.
-    const QMI_DEV: &str = "/dev/cdc-wdm0";
     fn row(label: &str, value: &str) -> DetailRow {
-        // 每个详情行都从这里走，所以翻译放在这里覆盖全部页面；动态值（IP、容量、
-        // SSID）查不到就原样返回，不受影响。
         DetailRow {
             kind: 0,
-            label: flipper_ui::strings::t(label).into(),
+            label: flipper_ui::strings::t(&label).into(),
             value: flipper_ui::strings::t(value).into(),
             percent: 0,
             dim: false,
@@ -868,7 +1083,7 @@ mod detail {
             Some((disk, kind)) => Disks { internal: usage(Some(disk)), internal_kind: kind, sd },
             // Nothing sysfs names, which is some other board: what it runs from is the
             // best guess at its own storage.
-            None => Disks { internal: sysinfo::disk_at("/"), internal_kind: "detail.disk", sd },
+            None => Disks { internal: sysinfo::disk_at("/"), internal_kind: "Disk", sd },
         }
     }
 
@@ -884,7 +1099,8 @@ mod detail {
         Routing(flipper_ui::route_watch::RouteWatch),
         Disk(Watch<Disks>),
         Battery(Watch<Battery>),
-        Modem(Watch<Modem>),
+        /// Not a poller: ModemManager says when something changes. See `mm`.
+        Modem(ModemScreen),
         /// Not a poller either: the channel is a choice, not a measurement, and
         /// asking what it offers is a read rather than a watch.
         Update(UpdateScreen),
@@ -910,83 +1126,153 @@ mod detail {
         Failed(String),
     }
 
-    /// The Update screen: the builds the server has, which channel is showing and
-    /// which of its builds is chosen.
+    /// PTT taps toward an unlock: how many so far, and when the first of them was.
+    #[derive(Default)]
+    struct Taps(std::cell::Cell<(u8, Option<std::time::Instant>)>);
+
+    impl Taps {
+        /// One tap. True on the FORCE_TAPS-th within FORCE_WINDOW, which starts the
+        /// count again.
+        fn tap(&self, now: std::time::Instant) -> bool {
+            let (n, first) = match self.0.get() {
+                (n, Some(first)) if now.duration_since(first) <= FORCE_WINDOW => (n + 1, first),
+                _ => (1, now),
+            };
+            if n < FORCE_TAPS {
+                self.0.set((n, Some(first)));
+                return false;
+            }
+            self.0.set((0, None));
+            true
+        }
+
+        /// Any other key starts the count again.
+        fn reset(&self) {
+            self.0.set((0, None));
+        }
+    }
+
+    /// A list read on a thread: the answer once it is in, and the thread until then.
+    struct Pending<T> {
+        got: std::cell::RefCell<Option<Result<T, String>>>,
+        rx: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<T, String>>>>,
+    }
+
+    impl<T: Send + 'static> Pending<T> {
+        fn spawn(name: &str, read: impl FnOnce() -> Result<T, String> + Send + 'static) -> Self {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started =
+                std::thread::Builder::new().name(name.into()).spawn(move || drop(tx.send(read())));
+            Self {
+                got: std::cell::RefCell::new(
+                    started.is_err().then(|| Err("cannot start a thread".to_string())),
+                ),
+                rx: std::cell::RefCell::new(started.is_ok().then_some(rx)),
+            }
+        }
+
+        /// Take the answer if the thread has one; whether it did.
+        fn collect(&self) -> bool {
+            let mut rx = self.rx.borrow_mut();
+            let Some(r) = rx.as_ref() else { return false };
+            let got = match r.try_recv() {
+                Ok(found) => found,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(_) => Err("the server did not answer".into()),
+            };
+            *self.got.borrow_mut() = Some(got);
+            *rx = None;
+            true
+        }
+
+        fn waiting(&self) -> bool {
+            self.rx.borrow().is_some()
+        }
+    }
+
+    /// The Reinstall screen: the installers the update directory offers, which channel
+    /// is showing and which of its versions is chosen. Unlocked by PTT, the build
+    /// server's dev builds too, on a channel of their own.
     ///
-    /// The builds are read once, in a thread, because learning a build's channel
-    /// means fetching that build's own manifest and there are twenty of them. Asking
-    /// as the keys moved is what made this screen freeze for seconds a press.
+    /// Read on a thread, once: the directory is one request, the build server one a
+    /// build, and asking as the keys moved is what once froze this screen.
     pub struct UpdateScreen {
-        pub channel: Channel,
+        /// The channel id showing.
+        pub channel: String,
         /// Which of `on_channel()` is chosen, an index into that filtered list.
         pub at: usize,
-        builds: std::cell::RefCell<Option<Result<Vec<Image>, String>>>,
-        loading: std::cell::RefCell<Option<std::sync::mpsc::Receiver<Result<Vec<Image>, String>>>>,
+        cdn: Pending<Vec<Image>>,
+        /// The build server's, once unlocked.
+        builds: Option<Pending<Vec<Image>>>,
+        taps: Taps,
         dirty: std::cell::Cell<bool>,
     }
 
     impl UpdateScreen {
         fn open() -> Self {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let started = std::thread::Builder::new()
-                .name("update-list".into())
-                .spawn(move || {
-                    let _ = tx.send(update::catalogue(update::DEPTH));
-                })
-                .is_ok();
             Self {
-                channel: Channel::default(),
+                channel: DEFAULT_CHANNEL.into(),
                 at: 0,
-                builds: std::cell::RefCell::new(
-                    (!started).then(|| Err("cannot ask the build server".to_string())),
-                ),
-                loading: std::cell::RefCell::new(started.then_some(rx)),
+                cdn: Pending::spawn("update-list", update::catalogue),
+                builds: None,
+                taps: Taps::default(),
                 dirty: std::cell::Cell::new(true),
             }
         }
 
-        /// Take the catalogue if the thread has finished. Called from the loop, which
-        /// is also what asks whether the screen is dirty.
+        /// Take whatever the threads have finished. Called from the loop, which is
+        /// also what asks whether the screen is dirty.
         fn collect(&self) {
-            let mut loading = self.loading.borrow_mut();
-            let Some(rx) = loading.as_ref() else { return };
-            match rx.try_recv() {
-                Ok(found) => {
-                    *self.builds.borrow_mut() = Some(found);
-                    *loading = None;
-                    self.dirty.set(true);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => {
-                    *self.builds.borrow_mut() = Some(Err("the build server did not answer".into()));
-                    *loading = None;
-                    self.dirty.set(true);
-                }
+            let builds = self.builds.as_ref().is_some_and(|b| b.collect());
+            if self.cdn.collect() || builds {
+                self.dirty.set(true);
             }
         }
 
-        /// Still waiting on the first read.
+        /// Still waiting on a read.
         pub fn loading(&self) -> bool {
-            self.loading.borrow().is_some()
+            self.cdn.waiting() || self.builds.as_ref().is_some_and(|b| b.waiting())
         }
 
-        /// The builds on the channel showing, newest first.
+        /// The channels there are to step through: the directory's, then the build
+        /// server's once unlocked.
+        fn channels(&self) -> Vec<String> {
+            let mut all = match self.cdn.got.borrow().as_ref() {
+                Some(Ok(images)) => update::channels(images),
+                _ => Vec::new(),
+            };
+            if self.builds.is_some() {
+                all.push(update::BUILDS.into());
+            }
+            all
+        }
+
+        /// The images on the channel showing, newest first.
         pub fn on_channel(&self) -> Result<Vec<Image>, String> {
-            match self.builds.borrow().as_ref() {
+            let source = match &self.builds {
+                Some(b) if self.channel == update::BUILDS => &b.got,
+                _ => &self.cdn.got,
+            };
+            match source.borrow().as_ref() {
                 None => Ok(Vec::new()),
                 Some(Err(e)) => Err(e.clone()),
                 Some(Ok(all)) => {
-                    Ok(all.iter().filter(|i| i.branch == self.channel.branch()).cloned().collect())
+                    Ok(all.iter().filter(|i| i.channel == self.channel).cloned().collect())
                 }
             }
         }
 
-        /// The build the screen is offering, if there is one.
+        /// The image the screen is offering, if there is one.
         pub fn chosen(&self) -> Option<Image> {
             self.on_channel().ok()?.get(self.at).cloned()
         }
 
-        /// Move along this channel's builds.
+        /// What the Channel row says.
+        pub fn channel_label(&self) -> String {
+            update::channel_label(&self.channel)
+        }
+
+        /// Move along this channel's versions.
         pub fn step_version(&mut self, forward: bool) -> bool {
             let total = self.on_channel().map(|v| v.len()).unwrap_or(0);
             if total == 0 {
@@ -999,59 +1285,67 @@ mod detail {
             moved
         }
 
-        /// Next channel, back to its newest build.
+        /// Next channel, back to its newest version.
         pub fn step_channel(&mut self) {
-            self.channel = self.channel.step(true);
+            let channels = self.channels();
+            let at = channels.iter().position(|c| *c == self.channel);
+            if let Some(next) = channels.get(at.map_or(0, |i| (i + 1) % channels.len())) {
+                self.channel = next.clone();
+            }
             self.at = 0;
             self.dirty.set(true);
         }
 
-        /// At the oldest build, where the left chevron goes out.
+        /// One PTT tap. The fifth within FORCE_WINDOW reads the build server's dev
+        /// builds and shows them; returns whether this tap did.
+        pub fn ptt(&mut self, now: std::time::Instant) -> bool {
+            if self.builds.is_some() || !self.taps.tap(now) {
+                return false;
+            }
+            self.builds = Some(Pending::spawn("update-builds", || update::builds(update::DEPTH)));
+            self.channel = update::BUILDS.into();
+            self.at = 0;
+            self.dirty.set(true);
+            true
+        }
+
+        pub fn reset_taps(&self) {
+            self.taps.reset();
+        }
+
+        /// At the oldest version, where the left chevron goes out.
         pub fn at_start(&self) -> bool {
             let total = self.on_channel().map(|v| v.len()).unwrap_or(0);
             total == 0 || self.at + 1 >= total
         }
 
-        /// At the newest build, where the right chevron goes out.
+        /// At the newest version, where the right chevron goes out.
         pub fn at_end(&self) -> bool {
             self.at == 0
         }
 
-        /// Fetch the chosen build and boot it, on a thread: a download is seconds and
+        /// Fetch the chosen image and boot it, on a thread: a download is seconds and
         /// the panel has to keep drawing what it is doing.
-        ///
-        /// The boot is the same call the boot menu makes, so the device tree is
-        /// assembled and this machine's memory node grafted onto it by the one piece
-        /// of code that knows to.
         pub fn start(&self) -> Option<std::sync::mpsc::Receiver<update::Progress>> {
             let image = self.chosen()?;
-            let to = self.channel.image_path();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
                 .name("update-fetch".into())
-                .spawn(move || {
-                    let mut placed = None;
-                    update::fetch(&image, &to, |p| {
-                        if let update::Progress::Ready(path) = &p {
-                            placed = Some(path.clone());
-                        }
-                        let _ = tx.send(p);
-                    });
-                    let Some(path) = placed else { return };
-                    // Returns only when it failed to leave, or on a dry run.
-                    if let Err(e) = boot::boot_image(&path) {
-                        let _ = tx.send(update::Progress::Failed(e));
-                    }
-                })
+                .spawn(move || update::install(&image, |p| drop(tx.send(p))))
                 .ok()?;
             Some(rx)
         }
     }
 
-    /// The Update FlipperOS screen: what `update-profile --list --every` said about the
+    /// The Update Flipper OS screen: what `update-profile --list --every` said about the
     /// profiles, which channel and build are showing, and the run started from here.
     pub struct ProfileScreen {
-        pub channel: Channel,
+        /// The update directory's id of the channel showing.
+        pub channel: String,
+        /// The directory's channels, read once on a thread; empty when it did not answer.
+        channels: std::cell::RefCell<Vec<component::DirChannel>>,
+        channels_rx:
+            std::cell::RefCell<Option<std::sync::mpsc::Receiver<Vec<component::DirChannel>>>>,
         /// Which of `offers()` is chosen, an index into that filtered list.
         pub at: usize,
         listing: std::cell::RefCell<Option<Result<Listing, String>>>,
@@ -1066,10 +1360,17 @@ mod detail {
         force: std::cell::Cell<bool>,
         /// Unlocked, the one profile the update is narrowed to; `None` is every one.
         only: Option<String>,
-        /// PTT taps so far, and when the first of them was.
-        taps: std::cell::Cell<(u8, Option<std::time::Instant>)>,
+        /// PTT taps toward the unlock.
+        taps: Taps,
+        /// Boot Menu, Recovery and MCU Firmware against the channel, each read on a
+        /// thread of its own.
+        parts: std::cell::RefCell<Vec<component::Status>>,
+        parts_rx: std::cell::RefCell<Option<std::sync::mpsc::Receiver<component::Status>>>,
         dirty: std::cell::Cell<bool>,
     }
+
+    /// The channel the screen opens on.
+    const DEFAULT_CHANNEL: &str = "nightly";
 
     /// PTT taps that unlock a forced update, and the time they must fall within.
     const FORCE_TAPS: u8 = 5;
@@ -1088,11 +1389,38 @@ mod detail {
                 .map(|_| rx)
         }
 
+        /// The parts from the update directory's channel, or unlocked by PTT, from the
+        /// newest dev build of each on the build server.
+        fn check_parts(&self) {
+            let source = if self.forced() {
+                component::Source::Builders("dev".into())
+            } else {
+                component::Source::Directory(self.channel.clone())
+            };
+            *self.parts.borrow_mut() =
+                component::Part::ALL.iter().map(|p| component::Status::checking(*p)).collect();
+            *self.parts_rx.borrow_mut() = Some(component::spawn_checks(source));
+        }
+
+        /// Read the update directory's channels on a thread.
+        fn spawn_channels() -> Option<std::sync::mpsc::Receiver<Vec<component::DirChannel>>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("profile-channels".into())
+                .spawn(move || {
+                    let _ = tx.send(component::channels(&component::directory()));
+                })
+                .ok()
+                .map(|_| rx)
+        }
+
         fn open() -> Self {
             let listing = Self::spawn_list(false);
             let started = listing.is_some();
-            Self {
-                channel: Channel::default(),
+            let screen = Self {
+                channel: DEFAULT_CHANNEL.into(),
+                channels: std::cell::RefCell::new(Vec::new()),
+                channels_rx: std::cell::RefCell::new(Self::spawn_channels()),
                 at: 0,
                 listing: std::cell::RefCell::new(
                     (!started).then(|| Err("cannot ask update-profile".to_string())),
@@ -1103,14 +1431,43 @@ mod detail {
                 running: std::cell::RefCell::new(None),
                 force: std::cell::Cell::new(false),
                 only: None,
-                taps: std::cell::Cell::new((0, None)),
+                taps: Taps::default(),
+                parts: std::cell::RefCell::new(Vec::new()),
+                parts_rx: std::cell::RefCell::new(None),
                 dirty: std::cell::Cell::new(true),
-            }
+            };
+            screen.check_parts();
+            screen
         }
 
         /// Take the listing once it is read, and every report the run has made since
         /// the last frame, keeping the newest.
         fn collect(&self) {
+            let mut channels_rx = self.channels_rx.borrow_mut();
+            if let Some(rx) = channels_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(found) => {
+                        *self.channels.borrow_mut() = found;
+                        *channels_rx = None;
+                        self.dirty.set(true);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(_) => {
+                        *channels_rx = None;
+                        self.dirty.set(true);
+                    }
+                }
+            }
+            drop(channels_rx);
+            if let Some(rx) = self.parts_rx.borrow().as_ref() {
+                while let Ok(status) = rx.try_recv() {
+                    let mut parts = self.parts.borrow_mut();
+                    if let Some(slot) = parts.iter_mut().find(|s| s.part == status.part) {
+                        *slot = status;
+                    }
+                    self.dirty.set(true);
+                }
+            }
             let mut loading = self.loading.borrow_mut();
             if let Some(rx) = loading.as_ref() {
                 match rx.try_recv() {
@@ -1154,7 +1511,17 @@ mod detail {
         }
 
         pub fn loading(&self) -> bool {
-            self.loading.borrow().is_some()
+            self.loading.borrow().is_some() || self.channels_rx.borrow().is_some()
+        }
+
+        /// The channel showing, as the directory lists it, once it is read.
+        fn dir_channel(&self) -> Option<component::DirChannel> {
+            self.channels.borrow().iter().find(|c| c.id == self.channel).cloned()
+        }
+
+        /// What the Channel row says.
+        fn channel_label(&self) -> String {
+            component::channel_label(&self.channel)
         }
 
         /// A run is under way, which the screen may not be left during.
@@ -1187,18 +1554,11 @@ mod detail {
             self.listing.borrow().as_ref().and_then(|l| l.as_ref().ok()).cloned()
         }
 
-        /// The builds on the channel showing, newest first; when forced, every one
-        /// the profile it is narrowed to has a stock in.
+        /// The builds a version of the channel showing has its profiles from, newest
+        /// first; when forced, every one the profile it is narrowed to has a stock in.
         fn offers(&self) -> Vec<Offer> {
-            let branch = self.channel.branch();
-            let forced = self.forced();
-            let only = self.only_profile();
             self.listing().map_or_else(Vec::new, |l| {
-                l.offers
-                    .into_iter()
-                    .filter(|o| forced || o.branch == branch)
-                    .filter(|o| only.as_ref().is_none_or(|p| o.kinds.contains(&p.kind)))
-                    .collect()
+                l.offers(self.dir_channel().as_ref(), self.forced(), self.only_profile().as_ref())
             })
         }
 
@@ -1233,6 +1593,27 @@ mod detail {
             (self.going(&listing, &offer) > 0).then_some(offer)
         }
 
+        /// Some part is still being read.
+        pub fn checking_parts(&self) -> bool {
+            self.parts.borrow().iter().any(|s| s.state == component::State::Checking)
+        }
+
+        /// The parts this machine has, as the screen lists them.
+        fn parts(&self) -> Vec<component::Status> {
+            let parts = self.parts.borrow();
+            parts.iter().filter(|s| s.state != component::State::Absent).cloned().collect()
+        }
+
+        /// The parts Update writes after the profiles.
+        fn pending_parts(&self) -> Vec<(component::Part, component::Build)> {
+            component::pending(&self.parts.borrow())
+        }
+
+        /// Update has something to do.
+        fn can_update(&self) -> bool {
+            self.chosen().is_some() || !self.pending_parts().is_empty()
+        }
+
         /// The number of the build Update would start.
         pub fn chosen_number(&self) -> Option<u32> {
             self.chosen().map(|o| o.number)
@@ -1251,25 +1632,20 @@ mod detail {
             if self.loading() || self.force.get() || self.busy() || self.finished().is_some() {
                 return false;
             }
-            let (n, first) = match self.taps.get() {
-                (n, Some(first)) if now.duration_since(first) <= FORCE_WINDOW => (n + 1, first),
-                _ => (1, now),
-            };
-            if n < FORCE_TAPS {
-                self.taps.set((n, Some(first)));
+            if !self.taps.tap(now) {
                 return false;
             }
-            self.taps.set((0, None));
             let Some(rx) = Self::spawn_list(true) else { return false };
             *self.loading.borrow_mut() = Some(rx);
             self.force.set(true);
+            self.check_parts();
             self.dirty.set(true);
             true
         }
 
         /// Any other key starts the count again.
         pub fn reset_taps(&self) {
-            self.taps.set((0, None));
+            self.taps.reset();
         }
 
         /// The build there is to go back to.
@@ -1285,9 +1661,19 @@ mod detail {
             moved
         }
 
+        /// The directory's next channel, round to the first.
         pub fn step_channel(&mut self) {
-            self.channel = self.channel.step(true);
+            let next = {
+                let channels = self.channels.borrow();
+                let at = channels.iter().position(|c| c.id == self.channel);
+                let Some(next) = channels.get(at.map_or(0, |i| (i + 1) % channels.len())) else {
+                    return;
+                };
+                next.id.clone()
+            };
+            self.channel = next;
             self.at = 0;
+            self.check_parts();
             self.dirty.set(true);
         }
 
@@ -1318,11 +1704,15 @@ mod detail {
         /// Update every profile that goes to the chosen build, or the one it is
         /// narrowed to. Nothing happens while a run is under way.
         pub fn start_update(&self) -> bool {
-            let Some(offer) = self.chosen().filter(|_| !self.busy()) else { return false };
+            let offer = self.chosen();
+            let parts = self.pending_parts();
+            if self.busy() || (offer.is_none() && parts.is_empty()) {
+                return false;
+            }
             self.goal.borrow_mut().clear();
             let force = self.forced();
             let only = self.only_profile();
-            self.spawn(move |tx| profile_update::update(offer.number, force, only.as_ref(), tx));
+            self.spawn(move |tx| profile_update::update_all(offer, force, only, parts, tx));
             true
         }
 
@@ -1342,7 +1732,348 @@ mod detail {
         }
     }
 
+    /// The 5G Modem app: which modem, by the port it is in, which of its pages is
+    /// showing, where the cursor is on the main one, and the focus that has
+    /// ModemManager read it closely while any of them is open.
+    ///
+    /// By port rather than by ModemManager's object: a modem that resets or switches
+    /// SIM comes back as a new object in the same port, and the screen stays on it.
+    ///
+    /// The main page draws on its own screen, `ModemBody`; the pages it opens are
+    /// lines on the detail screen, so they scroll and wrap like every other one.
+    pub struct ModemScreen {
+        /// The port name, or empty when there was no modem to open: then the screen
+        /// shows the first modem that turns up.
+        key: String,
+        pub page: flipper_ui::modem::Page,
+        /// The item the cursor is on, on the main page.
+        pub selected: usize,
+        /// Whether the modem has been on this screen, which makes its absence a
+        /// restart rather than no modem at all.
+        seen: std::cell::Cell<bool>,
+        generation: std::cell::Cell<u64>,
+        /// The SIM selector as last read, or `None` when it has to be read again: a
+        /// GPIO request a time, and asked for by every part of a redraw.
+        card: std::cell::Cell<Option<Option<flipper_ui::simsel::Card>>>,
+        speed: std::cell::RefCell<Speed>,
+        _focus: flipper_ui::mm::Focus,
+        /// Held while the Signal page is open: the per-antenna readings.
+        antennas: std::cell::RefCell<Option<flipper_ui::mm::AntennaFocus>>,
+        /// A SIM switch whose restart has not run its course: when it was asked for,
+        /// and whether the modem has left the bus since.
+        switching: std::cell::Cell<Option<(std::time::Instant, bool)>>,
+        /// The sysfs device of the modem last shown, for restarting one ModemManager
+        /// has lost: switched to a card that is not there, it has no object.
+        last_physdev: std::cell::RefCell<String>,
+    }
+
+    /// How long a SIM switch may hold the next one off, for a reset that never takes
+    /// the modem off the bus. The RG255C-GL is back in about a minute.
+    const SWITCH_HOLD: Duration = Duration::from_secs(120);
+
+    /// The data connection's speed, from its interface's byte counters a second
+    /// apart. sysfs rather than MM's bearer stats, which MM refreshes on a slower
+    /// schedule of its own.
+    #[derive(Default)]
+    struct Speed {
+        last: Option<(std::time::Instant, u64, u64)>,
+        rates: flipper_ui::modem::Rates,
+    }
+
+    impl ModemScreen {
+        /// This screen's modem, newest reading.
+        fn modem(&self) -> Option<flipper_ui::modem::Modem> {
+            let modems = flipper_ui::mm::modems();
+            let found = flipper_ui::modem::ordered(&modems)
+                .into_iter()
+                .find(|(name, _)| self.key.is_empty() || *name == self.key)
+                .map(|(_, m)| m.clone())
+                .map(
+                    |m| if std::env::var_os("FLIPCTL_MASK_IDS").is_some() { masked(m) } else { m },
+                );
+            self.seen.set(self.seen.get() || found.is_some());
+            if let Some(m) = &found {
+                self.last_physdev.replace(m.physdev.clone());
+            }
+            // A switch is over once the modem has gone and come back.
+            if let Some((at, gone)) = self.switching.get() {
+                if found.is_none() {
+                    self.switching.set(Some((at, true)));
+                } else if gone {
+                    self.switching.set(None);
+                }
+            }
+            found
+        }
+
+        /// A SIM switch has been made and the modem has not restarted yet: the
+        /// modem stays on the bus for a while before its reset takes, and a second
+        /// switch in that time only sends a reset into the first.
+        pub fn switching(&self) -> bool {
+            let held = self.switching.get().is_some_and(|(at, _)| at.elapsed() < SWITCH_HOLD);
+            if !held {
+                self.switching.set(None);
+            }
+            held
+        }
+
+        /// A switch has been made: hold the next one off until the modem is back.
+        pub fn switched(&self) {
+            self.switching.set(Some((std::time::Instant::now(), false)));
+        }
+
+        fn is_m2(m: Option<&flipper_ui::modem::Modem>, key: &str) -> bool {
+            m.map_or(key == "M.2", |m| flipper_ui::modem::port(&m.physdev).name == "M.2")
+        }
+
+        /// The main page, laid out.
+        pub fn view(&self) -> flipper_ui::modem::MainView {
+            let m = self.modem();
+            let m2 = Self::is_m2(m.as_ref(), &self.key);
+            // From the switch on, not from when the modem's reset takes it off the
+            // bus, some fifteen seconds later: the modem shown until then is the one
+            // being restarted.
+            let m = m.filter(|_| !self.switching());
+            let blocked = m2 && flipper_ui::mm::m2_blocked();
+            flipper_ui::modem::main_view(
+                m.as_ref(),
+                m2,
+                blocked,
+                self.seen.get(),
+                self.card(),
+                self.speed.borrow().rates,
+            )
+        }
+
+        /// Whether this modem has a radio switch to throw: the M.2 slot's.
+        pub fn has_switch(&self) -> bool {
+            Self::is_m2(self.modem().as_ref(), &self.key)
+        }
+
+        /// Which card the board's SIM selector has the modem on. Only the M.2 slot
+        /// is behind it; `None` for any other modem, and on a board without one.
+        pub fn card(&self) -> Option<flipper_ui::simsel::Card> {
+            if let Some(card) = self.card.get() {
+                return card;
+            }
+            let card = self.has_switch().then(flipper_ui::simsel::read).flatten();
+            self.card.set(Some(card));
+            card
+        }
+
+        /// Read the selector again on the next `card()`: it has been switched, or the
+        /// modem has changed.
+        pub fn forget_card(&self) {
+            self.card.set(None);
+        }
+
+        /// The row the cursor is on, on a page that has one: the SIM page's switch,
+        /// its first line. -1 elsewhere.
+        pub fn selected_row(&self) -> i32 {
+            if self.page == flipper_ui::modem::Page::Sim
+                && self.card().is_some()
+                && !self.switching()
+            {
+                0
+            } else {
+                -1
+            }
+        }
+
+        /// This modem's sysfs device, for asking ModemManager about it by port, or
+        /// the last one shown when ModemManager has none: a restart is still owed.
+        pub fn physdev(&self) -> Option<String> {
+            self.modem()
+                .map(|m| m.physdev)
+                .or_else(|| Some(self.last_physdev.borrow().clone()).filter(|p| !p.is_empty()))
+        }
+
+        /// What each item on the main page is, in order.
+        pub fn items(&self) -> Vec<flipper_ui::modem::What> {
+            self.view().items.iter().map(|i| i.what).collect()
+        }
+
+        pub fn buttons(&self) -> [&'static str; 5] {
+            use flipper_ui::modem::Page;
+            if self.page != Page::Main {
+                return ["", "", "", "", ""];
+            }
+            let items = self.items();
+            let info = items.get(self.selected).is_some_and(|w| w.has_info());
+            // Nothing to configure while there is no modem, or one restarting.
+            let config = if items.is_empty() { "" } else { "Config" };
+            ["", if info { "Info" } else { "" }, "", config, ""]
+        }
+
+        /// The open page's rows, for the detail screen.
+        fn rows(&self) -> Vec<DetailRow> {
+            use flipper_ui::modem::Line;
+            let m = self.modem();
+            let mut out = Vec::new();
+            let lines = flipper_ui::modem::page(
+                self.page,
+                m.as_ref(),
+                self.card(),
+                self.speed.borrow().rates,
+            );
+            for line in lines {
+                match line {
+                    Line::Head(t) => out.push(DetailRow { kind: 5, ..row(&t, "") }),
+                    Line::Pair { label, value } => out.extend(long(&label, &value)),
+                    Line::Text(t) => out.extend(wrapped(&t)),
+                    // Dimmed while a switch is still restarting the modem.
+                    Line::Action(t) => {
+                        out.push(DetailRow { kind: 11, dim: self.switching(), ..row(&t, "") })
+                    }
+                    // On the middle row of an otherwise empty screen.
+                    Line::Centered(t) => {
+                        let middle = (flipper_ui::theme::count::DETAIL_VISIBLE_ROWS - 1) / 2;
+                        out.extend((0..middle).map(|_| text("")));
+                        out.push(DetailRow { kind: 10, ..row("", &t) });
+                    }
+                }
+            }
+            out
+        }
+
+        /// Whether anything on the open page has moved: ModemManager's readings, or
+        /// a second gone by for the speed while there is a connection to time.
+        pub fn take_dirty(&self) -> bool {
+            // The antennas are asked for only while the Signal page is the one open.
+            {
+                let mut held = self.antennas.borrow_mut();
+                let wanted = self.page == flipper_ui::modem::Page::Signal;
+                if wanted && held.is_none() {
+                    *held = Some(flipper_ui::mm::antenna_focus());
+                } else if !wanted {
+                    *held = None;
+                }
+            }
+            let now = flipper_ui::mm::generation();
+            let mut dirty = self.generation.replace(now) != now;
+            if dirty {
+                self.forget_card();
+            }
+            let iface =
+                self.modem().and_then(|m| m.bearer).filter(|b| b.connected).map(|b| b.iface);
+            let mut speed = self.speed.borrow_mut();
+            let due = speed.last.is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(1));
+            if let (Some(iface), true) = (iface, due) {
+                let read = |what: &str| {
+                    std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{what}"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                };
+                if let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) {
+                    let at = std::time::Instant::now();
+                    if let Some((then, rx0, tx0)) = speed.last {
+                        let secs = at.duration_since(then).as_secs_f64().max(0.001);
+                        let fresh = flipper_ui::modem::Rates {
+                            down: Some(rx.saturating_sub(rx0) as f64 / secs),
+                            up: Some(tx.saturating_sub(tx0) as f64 / secs),
+                        };
+                        dirty |= fresh != speed.rates;
+                        speed.rates = fresh;
+                    }
+                    speed.last = Some((at, rx, tx));
+                }
+            }
+            dirty
+        }
+    }
+
+    /// The modem with what identifies it, the SIM and the connection replaced by
+    /// placeholders: for screenshots that go into public documentation. Set by
+    /// `FLIPCTL_MASK_IDS`, and only ever by hand.
+    fn masked(mut m: flipper_ui::modem::Modem) -> flipper_ui::modem::Modem {
+        m.imei = "860000000000000".into();
+        m.own_numbers = vec!["+447000000000".into()];
+        if let Some(sim) = m.sim.as_mut() {
+            sim.iccid = "89440000000000000000".into();
+            sim.imsi = "234150000000000".into();
+        }
+        if let Some(b) = m.bearer.as_mut() {
+            b.ipv4 = "10.0.0.2/30".into();
+            b.ipv4_gateway = "10.0.0.1".into();
+            b.ipv6 = "2001:db8:1a3:9f02::2/64".into();
+            b.dns = vec!["10.0.0.53".into(), "2001:db8::53".into()];
+        }
+        m
+    }
+
+    /// Put the 5G Modem app's main page on its screen.
+    pub fn apply_modem(screen: &flipper_ui::ui::Root, m: &ModemScreen) {
+        use flipper_ui::modem::Tone;
+        use flipper_ui::ui::{ModemItem, ModemRun};
+        let v = m.view();
+        let selected = m.selected.min(v.items.len().saturating_sub(1));
+        let px = |v: i32| v as f32;
+        let runs: Vec<ModemRun> = v
+            .runs
+            .iter()
+            .map(|r| ModemRun {
+                x: px(r.x),
+                y: px(r.y),
+                text: r.text.as_str().into(),
+                item: r.item as i32,
+                dim: r.tone == Tone::Dim,
+                right: r.right,
+            })
+            .collect();
+        let items: Vec<ModemItem> =
+            v.items.iter().map(|i| ModemItem { y: px(i.y), h: px(i.h) }).collect();
+        let dividers: Vec<f32> = v.dividers.iter().map(|&d| px(d)).collect();
+        screen.set_modem_runs(slint::ModelRc::new(slint::VecModel::from(runs)));
+        screen.set_modem_items(slint::ModelRc::new(slint::VecModel::from(items)));
+        screen.set_modem_dividers(slint::ModelRc::new(slint::VecModel::from(dividers)));
+        screen.set_modem_selected(selected as i32);
+        screen.set_modem_bars_show(v.bars.is_some());
+        if let Some(b) = v.bars {
+            screen.set_modem_bars_x(px(b.x));
+            screen.set_modem_bars_y(px(b.y));
+            screen.set_modem_bars_lit(i32::from(b.lit));
+            let signal = v.items.iter().position(|i| i.what == flipper_ui::modem::What::Signal);
+            screen.set_modem_bars_item(signal.map_or(-1, |i| i as i32));
+        }
+        screen.set_modem_message(v.message.as_str().into());
+        screen.set_modem_buttons(super::demo::labels(&m.buttons()));
+    }
+
     impl Live {
+        /// The 5G Modem app for the modem in port `key`, on its main page.
+        pub fn modem(key: String) -> Self {
+            Live::Modem(ModemScreen {
+                key,
+                page: flipper_ui::modem::Page::Main,
+                selected: 0,
+                seen: Default::default(),
+                generation: std::cell::Cell::new(flipper_ui::mm::generation()),
+                card: Default::default(),
+                speed: Default::default(),
+                _focus: flipper_ui::mm::focus(),
+                antennas: Default::default(),
+                switching: Default::default(),
+                last_physdev: Default::default(),
+            })
+        }
+
+        /// The row the cursor is on, for a page that has one, or -1.
+        pub fn selected_row(&self) -> i32 {
+            match self {
+                Live::Modem(m) => m.selected_row(),
+                _ => -1,
+            }
+        }
+
+        /// The 5G Modem app when it is on its main page, which draws on a screen of
+        /// its own rather than as rows.
+        pub fn modem_main(&self) -> Option<&ModemScreen> {
+            match self {
+                Live::Modem(m) if m.page == flipper_ui::modem::Page::Main => Some(m),
+                _ => None,
+            }
+        }
+
         /// Start the poller for `which` at its prototype's cadence.
         pub fn open(which: Detail) -> Self {
             match which {
@@ -1402,20 +2133,9 @@ mod detail {
                     Battery::default(),
                     sysinfo::battery,
                 )),
-                // modem5g.js polls every 500ms, which is four subprocesses at 2Hz:
-                // mmcli three times and qmicli once. Nothing on the page moves at
-                // that rate. Operator and access technology change on network
-                // events, and the signal is whatever ModemManager last cached --
-                // it refreshes on its own schedule, so asking twice a second
-                // cannot produce a newer number, only the same one again. Two
-                // seconds, which is the Ethernet page's cadence, is a quarter of
-                // the processes for the same screen.
-                Detail::Modem => Live::Modem(Watch::spawn(
-                    "watch-modem",
-                    Duration::from_secs(2),
-                    Modem::default(),
-                    || sysinfo::modem(QMI_DEV),
-                )),
+                // Opened from a menu row this is `Live::modem` with that row's
+                // modem. Opened by name, the first modem.
+                Detail::Modem => Live::modem(super::demo::modem_key(&[], 0)),
                 Detail::Update => Live::Update(UpdateScreen::open()),
                 Detail::Profile => Live::Profile(ProfileScreen::open()),
                 Detail::Revisions => Live::Revisions(sysinfo::install()),
@@ -1429,7 +2149,7 @@ mod detail {
                 Live::Routing(w) => w.take_dirty(),
                 Live::Disk(w) => w.take_dirty(),
                 Live::Battery(w) => w.take_dirty(),
-                Live::Modem(w) => w.take_dirty(),
+                Live::Modem(m) => m.take_dirty(),
                 Live::Update(u) => {
                     u.collect();
                     u.dirty.replace(false)
@@ -1451,7 +2171,7 @@ mod detail {
                 Live::Routing(w) => routing_rows(&w.get()),
                 Live::Disk(w) => disk_rows(&w.get()),
                 Live::Battery(w) => battery_rows(&w.get()),
-                Live::Modem(w) => modem_rows(&w.get()),
+                Live::Modem(m) => m.rows(),
                 Live::Update(u) => update_rows(u, applying),
                 Live::Profile(p) => profile_rows(p),
                 Live::Revisions(i) => joined(revisions_sections(i)),
@@ -1469,48 +2189,44 @@ mod detail {
 
         /// Soft-key labels, for the page scrolled to `offset`.
         pub fn buttons(&self, applying: &Applying, offset: i32) -> [&'static str; 5] {
-            self.buttons_raw(applying, offset).map(flipper_ui::strings::t)
-        }
-
-        /// The labels in English, which is also the key each is translated by.
-        fn buttons_raw(&self, applying: &Applying, offset: i32) -> [&'static str; 5] {
             match self {
                 Live::Update(u) if *applying == Applying::No && !u.loading() => {
                     // The channel is a soft key rather than a second chevron row: a
                     // detail screen has no cursor, so two adjustable rows would have
                     // no way to say which one left and right are for.
-                    let update = if u.chosen().is_some() { "action.run" } else { "" };
-                    ["action.back", "action.channel", "", "", update]
+                    let update = if u.chosen().is_some() { "Run" } else { "" };
+                    ["", "Channel", "", "", update]
                 }
                 // Nothing while it runs: leaving would hide a run that cannot be
                 // stopped, and powering off in the middle is what it warns about.
                 Live::Profile(p) if p.busy() => ["", "", "", "", ""],
                 Live::Profile(p) if p.finished().is_some() => {
                     let reboot =
-                        if matches!(p.finished(), Some(Step::Done(_))) { "menu.settings.reboot" } else { "" };
-                    ["action.back", "", "", "", reboot]
+                        if matches!(p.finished(), Some(Step::Done(_))) { "Reboot" } else { "" };
+                    ["", "", "", "", reboot]
                 }
                 Live::Profile(p) if !p.loading() => {
                     let channel = match (p.forced(), &p.only) {
                         (true, None) => "All",
-                        (true, Some(_)) => "detail.profile",
-                        (false, _) if p.updatable() => "action.channel",
+                        (true, Some(_)) => "Profile",
+                        (false, _) if p.updatable() => "Channel",
                         _ => "",
                     };
                     let rollback = if p.kept().is_some() { "Rollback" } else { "" };
-                    let update = if p.chosen().is_some() { "Update" } else { "" };
-                    ["action.back", channel, "", rollback, update]
+                    let update = if p.can_update() { "Update" } else { "" };
+                    ["", channel, "", rollback, update]
                 }
                 // A long page, read a section at a time, or taken away whole as a
                 // QR code.
                 Live::System(w) => {
                     let revisions = if w.get().install.is_empty() { "" } else { "Revisions" };
-                    ["action.back", revisions, "", "action.qr", self.next_stop(offset).map_or("", |s| s.1)]
+                    ["", revisions, "", "QR", self.next_stop(offset).map_or("", |s| s.1)]
                 }
                 Live::Revisions(_) => {
-                    ["action.back", "", "", "action.qr", self.next_stop(offset).map_or("", |s| s.1)]
+                    ["", "", "", "QR", self.next_stop(offset).map_or("", |s| s.1)]
                 }
-                _ => ["action.back", "", "", "", ""],
+                Live::Modem(m) => m.buttons(),
+                _ => ["", "", "", "", ""],
             }
         }
 
@@ -1576,20 +2292,17 @@ mod detail {
         }
     }
 
-    /// routing.js: a "detail.default_gateways" heading, then one line per route.
+    /// routing.js: a "Default gateways:" heading, then one line per route.
     fn routing_rows(routes: &[Route]) -> Vec<DetailRow> {
-        let mut out = vec![text("detail.default_gateways")];
+        let mut out = vec![text("Default gateways:")];
         if routes.is_empty() {
-            out.push(dim("detail.no_default_routes", ""));
+            out.push(dim("No default routes", ""));
             return out;
         }
         for r in routes {
-            out.push(row(
-                &format!("{} {} {}", r.family, flipper_ui::strings::t("detail.via"), r.dev),
-                &r.gateway,
-            ));
+            out.push(row(&format!("{} via {}", r.family, r.dev), &r.gateway));
             if let Some(m) = r.metric {
-                out.push(dim("detail.metric", &m.to_string()));
+                out.push(dim("metric", &m.to_string()));
             }
         }
         out
@@ -1605,7 +2318,7 @@ mod detail {
     /// mount point, and picking the card's partition by size, fixes both.
     fn one_disk(label: &str, d: &Disk) -> Vec<DetailRow> {
         if !d.mounted {
-            return vec![row(label, "detail.not_mounted")];
+            return vec![row(label, "Not mounted")];
         }
         let pct =
             if d.total_gb > 0.0 { (d.used_gb / d.total_gb * 100.0).round() as i32 } else { 0 };
@@ -1667,6 +2380,7 @@ mod detail {
             "rootfs" => "Root FS",
             "boot-menu" => "Boot menu",
             "recovery" => "Recovery",
+            "mcu-firmware" => "MCU",
             _ => "Install",
         }
     }
@@ -1689,22 +2403,40 @@ mod detail {
         }
     }
 
+    /// What an update put on a part: the update directory's version, or the build's
+    /// number off the build server.
+    fn update_version(u: &sysinfo::Installed) -> String {
+        if u.version.is_empty() {
+            u.number.map(|n| format!("#{n}")).unwrap_or_default()
+        } else {
+            u.version.clone()
+        }
+    }
+
     /// How the machine was installed, under Installed: a bundle by its number, or a
     /// custom install followed by the number of each build in it. `current`, the
     /// running profile and its build, goes after the install type, before the builds.
-    /// The dates are on Software Revisions.
+    /// Then what has been updated since, each part's latest. The dates are on
+    /// Software Revisions.
     fn install_rows(install: &sysinfo::Install, current: Vec<DetailRow>) -> Vec<DetailRow> {
         let number = |b: &sysinfo::Installed| b.number.map(|n| format!("#{n}")).unwrap_or_default();
-        match &install.bundle {
-            Some(b) => std::iter::once(row("detail.install_type", format!("Bundle {}", number(b)).trim()))
+        let mut out: Vec<DetailRow> = match &install.bundle {
+            Some(b) => std::iter::once(row("Install Type", format!("Bundle {}", number(b)).trim()))
                 .chain(current)
                 .collect(),
             None if install.parts.is_empty() => current,
-            None => std::iter::once(row("detail.install_type", "Custom"))
+            None => std::iter::once(row("Install Type", "Custom"))
                 .chain(current)
                 .chain(install.parts.iter().map(|p| row(part_label(&p.name), &number(p))))
                 .collect(),
+        };
+        if !install.updates.is_empty() {
+            out.push(row("Updated", ""));
+            for u in &install.updates {
+                out.extend(long(part_label(&u.name), &update_version(u)));
+            }
         }
+        out
     }
 
     /// Software Revisions: what each installed build was made from, a section per
@@ -1713,7 +2445,7 @@ mod detail {
     fn revisions_table(
         install: &sysinfo::Install,
     ) -> Vec<(&'static str, Vec<(DetailRow, String)>)> {
-        builds(install)
+        let mut sections: Vec<_> = builds(install)
             .into_iter()
             .map(|(label, summary, build)| {
                 let mut out: Vec<_> =
@@ -1723,7 +2455,27 @@ mod detail {
                 }
                 (label, out)
             })
-            .collect()
+            .collect();
+        // Every update in one section: a build off the build server with its sources,
+        // a version of the update directory with its channel and file's hash.
+        let mut out = Vec::new();
+        for u in &install.updates {
+            let summary = if u.version.is_empty() { build_text(u) } else { u.version.clone() };
+            out.extend(long(part_label(&u.name), &summary).into_iter().map(|r| (r, String::new())));
+            if !u.channel.is_empty() {
+                out.push((row("Channel", &u.channel), String::new()));
+                out.extend(table_row("sha256", "", &u.sha256));
+            }
+            for s in &u.sources {
+                out.extend(table_row(&s.codebase, &s.branch, &s.revision));
+            }
+        }
+        if !out.is_empty() {
+            // The section's first row is its title, which no one update is.
+            out.insert(0, (row("Updated", ""), String::new()));
+            sections.push(("Updated", out));
+        }
+        sections
     }
 
     /// Software Revisions' sections, rows alone.
@@ -1756,6 +2508,17 @@ mod detail {
                 build.sources.iter().map(|s| format!("{} {} {}", s.codebase, s.branch, s.revision)),
             );
         }
+        for u in &install.updates {
+            let label = part_label(&u.name);
+            if u.version.is_empty() {
+                out.push(format!("{label} update: {}", build_text(u)));
+            } else {
+                out.push(format!("{label} update: {} {} {}", u.channel, u.version, u.sha256));
+            }
+            out.extend(
+                u.sources.iter().map(|s| format!("{} {} {}", s.codebase, s.branch, s.revision)),
+            );
+        }
         out
     }
 
@@ -1765,57 +2528,57 @@ mod detail {
         let mut sections = Vec::new();
         let mut out = Vec::new();
         for (label, value) in [
-            ("detail.model", s.model.as_str()),
-            (flipper_ui::strings::t("detail.hostname"), &s.hostname),
-            ("detail.soc", &s.soc),
-            ("detail.cpu", &s.cpu),
-            ("detail.cpu_serial", &s.serial),
+            ("Model", s.model.as_str()),
+            ("Hostname", &s.hostname),
+            ("SoC", &s.soc),
+            ("CPU", &s.cpu),
+            ("CPU Serial", &s.serial),
         ] {
             out.extend(long(label, value));
         }
-        out.push(row("detail.memory", &sysinfo::memory_text(s.mem_used, s.mem_total)));
+        out.push(row("Memory", &sysinfo::memory_text(s.mem_used, s.mem_total)));
         sections.push(("Device", std::mem::take(&mut out)));
         if let Some(m) = &s.mcu {
-            for (label, value) in [("detail.mcu", &m.version), ("detail.slot", &m.slot), ("Boot", &m.boot)] {
+            for (label, value) in [("MCU", &m.version), ("Slot", &m.slot), ("Boot", &m.boot)] {
                 out.extend(long(label, value));
             }
-            sections.push(("detail.mcu", std::mem::take(&mut out)));
+            sections.push(("MCU", std::mem::take(&mut out)));
         }
-        out.extend(long("detail.os", &s.os));
-        for (label, value) in [("detail.profile", s.profile.as_str()), ("Installed", &s.installed)] {
+        out.extend(long("OS", &s.os));
+        for (label, value) in [("Profile", s.profile.as_str()), ("Installed", &s.installed)] {
             out.extend(long(label, value));
         }
         let build = if s.build.is_empty() { String::new() } else { format!("#{}", s.build) };
         let current = long("Current Profile", format!("{} {build}", s.profile).trim());
         out.extend(install_rows(&s.install, current));
-        out.extend(long("detail.kernel", &s.kernel));
-        sections.push((flipper_ui::strings::t("text.software"), std::mem::take(&mut out)));
+        out.extend(long("Kernel", &s.kernel));
+        sections.push(("Software", std::mem::take(&mut out)));
         if let Some(u) = &s.ufs {
             for (label, value) in [
-                ("detail.ufs", u.name.as_str()),
-                ("detail.size", &u.size),
-                ("detail.version", &u.version),
-                ("led.link", &u.link),
-                ("detail.life_used", &u.life),
-                ("detail.health", &u.health),
+                ("UFS", u.name.as_str()),
+                ("Size", &u.size),
+                ("Version", &u.version),
+                ("Link", &u.link),
+                ("Life Used", &u.life),
+                ("Health", &u.health),
             ] {
                 out.extend(long(label, value));
             }
-            sections.push(("detail.ufs", std::mem::take(&mut out)));
+            sections.push(("UFS", std::mem::take(&mut out)));
         }
         match &s.sd {
             Some(c) => {
                 for (label, value) in
-                    [("detail.sd_card", c.name.as_str()), ("SD size", &c.size), ("SD type", &c.kind)]
+                    [("SD Card", c.name.as_str()), ("SD Size", &c.size), ("SD Type", &c.kind)]
                 {
                     out.extend(long(label, value));
                 }
                 let r = &c.ratings;
                 for (label, value) in [
-                    ("SD speed class", &r.speed),
-                    ("SD UHS grade", &r.uhs),
-                    ("SD video class", &r.video),
-                    ("SD app class", &r.app),
+                    ("SD Speed Class", &r.speed),
+                    ("SD UHS Grade", &r.uhs),
+                    ("SD Video Class", &r.video),
+                    ("SD App Class", &r.app),
                 ] {
                     if !value.is_empty() {
                         out.extend(long(label, value));
@@ -1825,47 +2588,47 @@ mod detail {
                 let w = &c.switch;
                 if !w.speeds.is_empty() {
                     for (label, value) in [
-                        ("SD speeds", &w.speeds),
-                        ("SD power limit", &w.power),
-                        ("SD current", &w.current),
-                        ("SD commands", &w.commands),
+                        ("SD Speeds", &w.speeds),
+                        ("SD Power Limit", &w.power),
+                        ("SD Current", &w.current),
+                        ("SD Commands", &w.commands),
                     ] {
                         out.extend(long(label, value));
                     }
                 }
                 for (label, value) in [
-                    ("SD spec", &c.spec),
-                    ("SD allocation unit", &c.au),
-                    ("SD perf", &c.perf),
-                    ("SD discard", &c.discard),
-                    ("SD made", &c.made),
-                    ("SD serial", &c.serial),
+                    ("SD Spec", &c.spec),
+                    ("SD Allocation Unit", &c.au),
+                    ("SD Perf", &c.perf),
+                    ("SD Discard", &c.discard),
+                    ("SD Made", &c.made),
+                    ("SD Serial", &c.serial),
                     ("SD OEM", &c.oem),
-                    ("SD rev", &c.rev),
+                    ("SD Rev", &c.rev),
                 ] {
                     out.extend(long(label, value));
                 }
                 if c.sduc {
-                    out.push(row("SD boot", "no (SDUC)"));
+                    out.push(row("SD Boot", "no (SDUC)"));
                 }
                 if c.locked {
-                    out.push(row("SD lock", "write-protected"));
+                    out.push(row("SD Lock", "write-protected"));
                 }
             }
-            None => out.push(row("detail.sd_card", "none")),
+            None => out.push(row("SD Card", "none")),
         }
         sections.push(("SD", std::mem::take(&mut out)));
         if let Some(p) = &s.pack {
             let b = battery(p);
             for (label, value) in [
-                ("detail.battery", b.what),
-                ("detail.capacity", b.capacity),
-                ("detail.cycles", b.cycles),
-                ("Batt health", b.health),
+                ("Battery", b.what),
+                ("Capacity", b.capacity),
+                ("Cycles", b.cycles),
+                ("Batt Health", b.health),
             ] {
                 out.extend(long(label, &value));
             }
-            sections.push(("detail.battery", std::mem::take(&mut out)));
+            sections.push(("Battery", std::mem::take(&mut out)));
         }
         for (kind, what) in &s.radios {
             out.extend(long(kind, what));
@@ -1878,8 +2641,8 @@ mod detail {
         // Radios and addresses are pushed whether or not they found anything, and an
         // empty section is dropped below: a divider between nothing and nothing is a
         // line with no reason.
-        out.extend(long("detail.uptime", &s.uptime));
-        sections.push(("detail.uptime", out));
+        out.extend(long("Uptime", &s.uptime));
+        sections.push(("Uptime", out));
         sections.retain(|(_, rows)| !rows.is_empty());
         sections
     }
@@ -1927,24 +2690,24 @@ mod detail {
     fn system_qr(s: &System) -> Vec<String> {
         let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
         let mut out: Vec<(String, String)> = vec![
-            ("detail.model".into(), s.model.clone()),
+            ("Model".into(), s.model.clone()),
             ("Host".into(), s.hostname.clone()),
-            ("detail.soc".into(), s.soc.clone()),
-            ("detail.cpu".into(), s.cpu.clone()),
-            ("detail.cpu_serial".into(), s.serial.clone()),
-            ("detail.memory".into(), sysinfo::installed_text(s.mem_total)),
+            ("SoC".into(), s.soc.clone()),
+            ("CPU".into(), s.cpu.clone()),
+            ("CPU Serial".into(), s.serial.clone()),
+            ("Memory".into(), sysinfo::installed_text(s.mem_total)),
         ];
         if let Some(m) = &s.mcu {
             out.extend([
-                ("detail.mcu".into(), m.version.clone()),
-                ("MCU slot".into(), m.slot.clone()),
-                ("MCU boot".into(), m.boot.clone()),
+                ("MCU".into(), m.version.clone()),
+                ("MCU Slot".into(), m.slot.clone()),
+                ("MCU Boot".into(), m.boot.clone()),
             ]);
         }
         out.extend([
-            ("detail.os".into(), s.os.clone()),
-            ("detail.profile".into(), s.profile.clone()),
-            ("detail.kernel".into(), s.kernel.clone()),
+            ("OS".into(), s.os.clone()),
+            ("Profile".into(), s.profile.clone()),
+            ("Kernel".into(), s.kernel.clone()),
             ("flipctl".into(), COMMIT.into()),
         ]);
         // The builds and not their sources: those are a line of ninety characters
@@ -1952,21 +2715,21 @@ mod detail {
         out.extend(builds(&s.install).into_iter().map(|(k, v, _)| (k.into(), v)));
         if let Some(u) = &s.ufs {
             out.extend([
-                ("detail.ufs".into(), u.name.clone()),
-                ("detail.size".into(), u.size.clone()),
-                ("detail.version".into(), u.version.clone()),
-                ("led.link".into(), u.link.clone()),
-                ("detail.life_used".into(), u.life.clone()),
-                ("detail.health".into(), u.health.clone()),
+                ("UFS".into(), u.name.clone()),
+                ("Size".into(), u.size.clone()),
+                ("Version".into(), u.version.clone()),
+                ("Link".into(), u.link.clone()),
+                ("Life Used".into(), u.life.clone()),
+                ("Health".into(), u.health.clone()),
             ]);
         }
         if let Some(p) = &s.pack {
             let b = battery(p);
             out.extend([
-                ("detail.battery".into(), b.what),
-                ("detail.capacity".into(), b.capacity),
-                ("detail.cycles".into(), b.cycles),
-                ("detail.health".into(), b.health),
+                ("Battery".into(), b.what),
+                ("Capacity".into(), b.capacity),
+                ("Cycles".into(), b.cycles),
+                ("Health".into(), b.health),
             ]);
         }
         out.extend(s.macs.iter().map(|(what, address)| (format!("{what} MAC"), address.clone())));
@@ -2028,14 +2791,14 @@ mod detail {
     fn disk_rows(d: &Disks) -> Vec<DetailRow> {
         let mut out = one_disk(d.internal_kind, &d.internal);
         out.push(divider());
-        out.extend(one_disk("detail.sd_card", &d.sd));
+        out.extend(one_disk("SD Card", &d.sd));
         out
     }
 
     /// power.js: status and time left, the capacity bar, then the electricals.
     fn battery_rows(b: &Battery) -> Vec<DetailRow> {
         if !b.available {
-            return vec![row("detail.battery", "detail.not_found")];
+            return vec![row("Battery", "Not found")];
         }
         let charging = b.status == "Charging";
         let full = b.status == "Full";
@@ -2062,69 +2825,13 @@ mod detail {
                 _ => "--".into(),
             },
         ));
-        out.push(row("detail.voltage", &b.voltage.map_or("--".into(), |v| format!("{v:.3} V"))));
+        out.push(row("Voltage", &b.voltage.map_or("--".into(), |v| format!("{v:.3} V"))));
         out.push(row("Current", &b.current.map_or("--".into(), |v| format!("{v:.3} A"))));
-        out.push(row("led.power", &b.power.map_or("-- W".into(), |v| format!("{v:.3} W"))));
+        out.push(row("Power", &b.power.map_or("-- W".into(), |v| format!("{v:.3} W"))));
         if let Some(t) = b.temp {
             // sysfs reports tenths of a degree.
-            out.push(row("detail.temp", &format!("{:.1} C", t as f32 / 10.0)));
+            out.push(row("Temp", &format!("{:.1} C", t as f32 / 10.0)));
         }
-        out
-    }
-
-    /// modem5g.js, in its own row order: identity, signal, cell, then the link.
-    fn modem_rows(m: &Modem) -> Vec<DetailRow> {
-        if !m.available {
-            return vec![row("detail.modem", "detail.not_available")];
-        }
-        let dash = |s: &str| if s.is_empty() { "--".to_string() } else { s.to_string() };
-        // techLabel in the prototype uppercases whatever ModemManager reports.
-        let tech = if m.access_tech.is_empty() {
-            "--".to_string()
-        } else {
-            m.access_tech.join("/").to_uppercase()
-        };
-        let mut out = vec![
-            row(&dash(&m.operator), &tech),
-            row(
-                "detail.signal",
-                &format!(
-                    "{} ({}/5)",
-                    m.signal_quality.map_or("--%".into(), |q| format!("{q}%")),
-                    sysinfo::signal_bars(m.signal_quality)
-                ),
-            ),
-        ];
-        if !m.rsrp.is_empty() {
-            out.push(dim("RSRP", &m.rsrp));
-        }
-        out.push(divider());
-        out.push(row("detail.tac", &dash(&m.tac)));
-        out.push(row("Cell ID", &dash(&m.cell_id)));
-        out.push(row(
-            "PLMN",
-            &if m.mcc.is_empty() || m.mnc.is_empty() {
-                "--".into()
-            } else {
-                format!("{}/{}", m.mcc, m.mnc)
-            },
-        ));
-        out.push(row("PCI", &dash(&m.pci)));
-        if !m.band.is_empty() {
-            out.push(dim("Band", &m.band));
-        } else if !m.earfcn.is_empty() {
-            out.push(dim("EARFCN", &m.earfcn));
-        }
-        out.push(divider());
-        out.push(row("detail.model", &dash(&m.model)));
-        out.push(row("IP", &dash(&m.ip4)));
-        out.push(row(
-            "led.link",
-            &match m.dl_mbps {
-                Some(v) => format!("{v:.0} Mbit/s"),
-                None => "--".into(),
-            },
-        ));
         out
     }
 
@@ -2155,8 +2862,8 @@ mod detail {
         flipper_ui::ui::EthDetailRow {
             kind,
             top: 0.0,
-            label: label.into(),
-            value: value.into(),
+            label: flipper_ui::strings::t(label).into(),
+            value: flipper_ui::strings::t(value).into(),
             speed: "".into(),
             rx: "".into(),
             tx: "".into(),
@@ -2192,7 +2899,7 @@ mod detail {
         let mut out = Vec::new();
         // The prototype cleans NetworkManager's state string; sysfs gives the plain
         // word already.
-        let state = if iface.connected { "state.connected" } else { "disconnected" };
+        let state = if iface.connected { "Connected" } else { "Disconnected" };
         out.push(drow(0, &format!("{}  {}", sysinfo::iface_display_name(&iface.name), state), ""));
 
         let speed = sysinfo::format_speed(iface.speed);
@@ -2244,26 +2951,26 @@ mod detail {
     /// would be a lie.
     fn update_rows(u: &UpdateScreen, applying: &Applying) -> Vec<DetailRow> {
         if u.loading() {
-            return vec![text("detail.checking_build_server")];
+            return vec![text("Checking the build server...")];
         }
         let builds = match u.on_channel() {
             Ok(builds) => builds,
             Err(why) => {
-                let mut out = vec![row("action.channel", u.channel.name()), divider()];
+                let mut out = vec![no_version(), row("Channel", &u.channel_label()), divider()];
                 out.extend(wrapped(&why));
                 return out;
             }
         };
         let Some(image) = builds.get(u.at) else {
-            let none = format!("no {} build to install", u.channel.name());
-            return vec![row("action.channel", u.channel.name()), divider(), text(&none)];
+            let none = format!("no {} build to install", u.channel_label());
+            return vec![no_version(), row("Channel", &u.channel_label()), divider(), text(&none)];
         };
         let version = if *applying == Applying::No {
-            chevron("detail.version", &image.version)
+            chevron("Version", &image.version)
         } else {
-            row("detail.version", &image.version)
+            row("Version", &image.version)
         };
-        let mut out = vec![version, row("action.channel", u.channel.name()), divider()];
+        let mut out = vec![version, row("Channel", &u.channel_label()), divider()];
         match applying {
             Applying::Fetching(so_far, total) => {
                 let got = update::megabytes(*so_far);
@@ -2272,50 +2979,44 @@ mod detail {
                 } else {
                     got
                 };
-                out.push(row("state.downloading", &said));
-                out.push(text("detail.do_not_power_off"));
+                out.push(row("Downloading", &said));
+                out.push(text("Do not power off"));
             }
             Applying::Booting => {
-                out.push(row("detail.starting_installer", ""));
-                out.push(text("detail.do_not_power_off"));
+                out.push(row("Starting the installer", ""));
+                out.push(text("Do not power off"));
             }
             Applying::Failed(e) => {
-                out.push(row("text.install_failed", ""));
+                out.push(row("Install failed", ""));
                 out.extend(wrapped(e));
             }
             Applying::No => {
                 if !image.revision.is_empty() {
-                    out.push(row("detail.commit", image.short()));
+                    out.push(row("Commit", image.short()));
                 }
                 if image.bytes > 0 {
-                    out.push(row("detail.size", &update::megabytes(image.bytes)));
+                    out.push(row("Size", &update::megabytes(image.bytes)));
                 }
-                out.push(text("detail.reboots_into_installer"));
+                out.push(text("Reboots into the installer"));
             }
         }
         out
     }
 
-    /// check-profile's word, as the screen says it.
-    fn status_text(word: &str) -> &'static str {
-        match word {
-            "pristine" => "Pristine",
-            "booted" => "Booted",
-            "customized" => "Customized",
-            "packages" => "Packages changed",
-            "system" => "detail.system_files_changed",
-            _ => "detail.unknown",
-        }
+    /// The Version row of a channel with nothing to offer, kept so that Channel does
+    /// not move when the channel changes.
+    fn no_version() -> DetailRow {
+        dim("Version", "-")
     }
 
     fn profile_rows(p: &ProfileScreen) -> Vec<DetailRow> {
         if p.loading() {
-            return vec![text("detail.checking_build_server")];
+            return vec![text("Checking the build server...")];
         }
         let listing = match p.listing.borrow().clone() {
             Some(Ok(l)) => l,
             Some(Err(why)) => {
-                let mut out = vec![row("text.cannot_check_updates", "")];
+                let mut out = vec![row("Cannot check for updates", "")];
                 out.extend(wrapped(&why));
                 return out;
             }
@@ -2327,7 +3028,7 @@ mod detail {
             listing.profiles.iter().partition(|p| profile_update::updatable(&p.state));
         let mut out = Vec::new();
         for (heading, group) in [
-            ("detail.updated_automatically", &free),
+            ("Updated automatically", &free),
             (if p.forced() { "Changes dropped" } else { "Blocked" }, &held),
         ] {
             if group.is_empty() {
@@ -2337,57 +3038,69 @@ mod detail {
             for profile in group {
                 out.push(row(
                     &format!("{} {}", boot::display_name(&profile.name), profile.build),
-                    status_text(&profile.state),
+                    profile_update::state_text(&profile.state),
                 ));
             }
         }
         if let Some(kept) = listing.kept {
-            out.push(row("action.previous", &kept.to_string()));
+            out.push(row("Previous", &kept.to_string()));
+        }
+        for part in p.parts() {
+            out.push(row(part.part.label(), &part.value()));
         }
         out.push(divider());
         match p.step.borrow().clone() {
             Some(Step::Working(pct, step)) => {
                 out.push(row(&step, ""));
                 out.push(gauge(&format!("{pct}%"), i32::from(pct)));
-                out.push(text("detail.do_not_power_off"));
+                out.push(text("Do not power off"));
             }
             Some(Step::Done(results)) => {
-                out.push(row("action.done", ""));
+                out.push(row("Done", ""));
                 out.extend(wrapped(&p.goal.borrow()));
                 for said in &results {
                     out.extend(wrapped(said));
                 }
-                out.push(text("text.reboot_to_use"));
+                out.push(text("Reboot to use it"));
             }
             Some(Step::Failed(e)) => {
-                out.push(row("text.update_failed", ""));
+                out.push(row("Update failed", ""));
                 out.extend(wrapped(&e));
             }
             None if free.is_empty() && !p.forced() => {}
             None => {
                 if p.forced() {
                     let only = p.only_profile().map(|o| boot::display_name(&o.name));
-                    out.push(row("text.profiles", only.as_deref().unwrap_or("All")));
+                    out.push(row("Profiles", only.as_deref().unwrap_or("All")));
                 }
                 match p.offers().get(p.at) {
                     Some(offer) => {
-                        out.push(chevron("detail.version", &offer.number.to_string()));
-                        let channel =
-                            if p.forced() { offer.branch.as_str() } else { p.channel.name() };
-                        out.push(row("action.channel", channel));
-                        out.push(row("action.download", &update::megabytes(offer.bytes)));
+                        out.push(chevron("Version", &offer.number.to_string()));
+                        let channel = if p.forced() {
+                            component::branch_label(&offer.branch)
+                        } else {
+                            p.channel_label()
+                        };
+                        out.push(row("Channel", &channel));
+                        out.push(row("Download", &update::megabytes(offer.bytes)));
                         let going = p.going(&listing, offer);
                         let of = listing.profiles.len();
                         out.push(text(&format!("Updates {going} of {of} profiles")));
                         if p.forced() && p.modified() {
-                            out.push(text("text.changes_dropped"));
-                            out.push(text("text.keep_a_copy"));
+                            out.push(text("Package and system changes are dropped"));
+                            out.push(text("These keep a copy to go back to"));
                         }
                     }
-                    None if p.forced() => out.push(text("text.no_build")),
+                    None if p.forced() => out.push(text("no build for these profiles")),
                     None => {
-                        out.push(row("action.channel", p.channel.name()));
-                        let none = format!("no newer {} build", p.channel.name());
+                        out.push(no_version());
+                        let label = p.channel_label();
+                        out.push(row("Channel", &label));
+                        let none = if p.channels.borrow().is_empty() {
+                            "the update server did not answer".to_string()
+                        } else {
+                            format!("no newer {label} build")
+                        };
                         out.push(text(&none));
                     }
                 }
@@ -2409,7 +3122,7 @@ mod wifi {
         detail_layout, detail_rows, ensure_visible, fit_password, keep_row_visible,
         next_selectable, one_line, page_rows, passphrase_warning, reason, saved_content_h,
         saved_layout, saved_match, saved_names, saved_rows, selectable, visible_layout,
-        tab, visible_rows, whole, Act, DetailAct, DetailView, Layout, SAVED_TAB, VISIBLE_TAB,
+        visible_rows, whole, Act, DetailAct, DetailView, Layout, SAVED_TAB, VISIBLE_TAB,
     };
     use flipper_ui::wifi::{DetailRow, Details, NetRow, Row, Saved};
 
@@ -2487,7 +3200,7 @@ mod wifi {
             self.details.is_none()
         }
 
-        /// Flip Auto join, and tell NetworkManager.
+        /// Flip Auto Join, and tell NetworkManager.
         ///
         /// Optimistic, like the radio toggles: the row flips on the frame the key
         /// was pressed on and the command runs detached, because
@@ -2567,7 +3280,6 @@ mod wifi {
                 .map(|r| flipper_ui::ui::WifiRow {
                     kind: r.kind,
                     y: r.y as f32,
-                    // The rows carry ids and values; the ids become words here.
                     text: flipper_ui::strings::t(&r.text).into(),
                     value: flipper_ui::strings::t(&r.value).into(),
                     text_x: r.text_x as f32,
@@ -2861,6 +3573,30 @@ struct WlApp {
     status: bool,
     /// Which edge is the app's own top, so the bar goes there rather than on ours.
     rotate: flipper_ui::Rotate,
+    /// Whether Back goes to the app, which asks for the background itself.
+    takes_back: bool,
+}
+
+/// Where flipctl goes when the app in front goes to the background.
+#[cfg(feature = "wayland")]
+#[derive(Clone, Copy)]
+enum Away {
+    /// Back on the app's first step: the screen it was started from.
+    Back,
+    /// AppSwitch: the deck, over the screen it was started from.
+    Deck,
+    /// An Esc the app left: the home screen.
+    Home,
+}
+
+#[cfg(feature = "wayland")]
+impl WlApp {
+    /// Whether `pid` is this app: the process started for it, or one under it, since
+    /// the program is a grandchild of that one in a bundle.
+    fn owns(&self, pid: u32) -> bool {
+        let started = self.session.pid();
+        pid == started || flipper_ui::app::ancestors(pid).contains(&started)
+    }
 }
 
 /// The arguments saved for `name`'s next start, taken so they go to that start only.
@@ -2942,9 +3678,11 @@ fn start_hosted(
     let host = host.as_mut()?;
 
     // Its own size if it insists on one, the panel's otherwise. Doom renders 320x200
-    // and cannot be told otherwise, and here it simply gets an output that shape.
-    let (w, h) =
-        entry.size.unwrap_or((u32::from(flipper_ui::PANEL_W), u32::from(flipper_ui::PANEL_H)));
+    // and cannot be told otherwise, and here it simply gets an output that shape. A
+    // portrait app asks for the panel transposed, which is what makes its page fill the
+    // frame: the capture is turned on the way to the glass, so 144 by 256 becomes 256
+    // by 144 with nothing resampled.
+    let (w, h) = app_size(entry);
     let place = match host.place(w, h) {
         Ok(place) => place,
         Err(e) => {
@@ -2968,6 +3706,7 @@ fn start_hosted(
         h,
         &env,
         entry.audio,
+        entry.rotate,
     ) {
         Ok(session) => {
             eprintln!(
@@ -2984,6 +3723,7 @@ fn start_hosted(
                 size: (w, h),
                 status: entry.status,
                 rotate: entry.rotate,
+                takes_back: entry.takes_back(via),
             });
             Some(entry.name.clone())
         }
@@ -2995,57 +3735,84 @@ fn start_hosted(
     }
 }
 
-/// flipctl's status bar, drawn for an app that is turned sideways.
+/// The size a hosted app draws at, and what its output is made.
 ///
-/// The panel is landscape and its own bar is 256 long, but a portrait app's top edge is
-/// 144, so rotating the rendered one would crop the clock off the end. This draws a bar
-/// to the width it will actually occupy, from the same status flipctl shows everywhere
-/// else, and hands it back as a strip `STATUS_BAR_H` tall.
+/// The panel's own shape unless the app asks for one. A portrait app asks for nothing
+/// and gets the panel transposed: its page is 144 across and 256 down, read with the
+/// device turned, so the output is that shape and the capture is turned onto the glass.
+/// An app that names a size gets exactly that, rotation or not -- it has said what it
+/// draws and is taken at its word.
 #[cfg(all(feature = "device", feature = "slint", feature = "wayland"))]
-fn portrait_status(status: &flipper_ui::Status, long: u16) -> Vec<flipper_ui::Gray8> {
-    use flipper_ui::font::TITLE;
+fn app_size(entry: &flipper_ui::app::AppEntry) -> (u32, u32) {
+    let (pw, ph) = (u32::from(flipper_ui::PANEL_W), u32::from(flipper_ui::PANEL_H));
+    entry.size.unwrap_or(match entry.rotate {
+        flipper_ui::Rotate::None => (pw, ph),
+        _ => (ph, pw),
+    })
+}
+
+/// Where the portrait bar sits in flipctl's own scene, in panel coordinates.
+///
+/// `Root` parks a `PortraitBar` in its bottom-left corner when `portrait_strip` is set, and
+/// this is that corner. The two numbers are a contract with `root.slint`: the bar is
+/// `status_bar_h` tall and sits against the bottom edge, so its top is the panel's height
+/// less that. A landscape `Root` is 256 wide, so the strip is read from `x` 0..143 - the
+/// turned page's width - rather than to the scene's edge.
+#[cfg(all(feature = "device", feature = "slint", feature = "wayland"))]
+fn portrait_strip_at() -> (usize, usize) {
+    (0, usize::from(flipper_ui::PANEL_H) - flipper_ui::theme::metric::STATUS_BAR_H as usize)
+}
+
+/// The status bar a turned app wears, at the width a portrait page has.
+///
+/// Drawn by the framework's own `PortraitBar` - which is the same `StatusBar` the landscape
+/// screen draws, at 144 columns instead of 256 - and lifted out of flipctl's scene. The
+/// platform here hands out one window and `set_platform` may only be called once, so the
+/// component cannot be rendered by itself; drawing it into the scene at a known corner and
+/// cutting it out is the same route the landscape bar takes, where the scene is rendered and
+/// its top rows are kept.
+///
+/// `None` when the scene would not render. A black strip is a bar nobody can read, and
+/// handing one back would leave the caller thinking it had a bar to show until the status
+/// next moved.
+///
+/// This used to be drawn by hand in Rust, in the built-in `TITLE` face on a strip of its own,
+/// which made two bars that disagreed about their ground, their ink, their icons and their
+/// typeface. There is one bar now, and a change to `statusbar.slint` reaches both.
+#[cfg(all(feature = "device", feature = "slint", feature = "wayland"))]
+fn portrait_status(
+    window: &slint::platform::software_renderer::MinimalSoftwareWindow,
+    screen: &flipper_ui::ui::Root,
+    long: u16,
+) -> Option<Vec<flipper_ui::Gray8>> {
     use flipper_ui::theme::metric::STATUS_BAR_H;
 
-    let tall = STATUS_BAR_H as u16;
-    let mut strip = flipper_ui::Surface::new(long, tall);
-    strip.clear(flipper_ui::Gray8::WHITE);
+    let (px, py) = portrait_strip_at();
+    let (pw, tall) = (usize::from(long), STATUS_BAR_H as usize);
 
-    // The same things flipctl's own bar shows, in the same order: the radios at the
-    // leading edge, the battery at the trailing one. No clock, because flipctl's bar
-    // has none and a turned app should get the same bar rather than a different one.
-    let mut ink = |text: &str, x: i32| {
-        TITLE.for_each_pixel(text, x, 2, |px, py| {
-            strip.pixel(px, py, flipper_ui::Gray8::BLACK);
-        });
-    };
+    // Ask for the bar, render the scene, and put the flag back: the scene is flipctl's own
+    // screen and must not keep a bar parked in its corner.
+    screen.set_portrait_strip(true);
+    window.request_redraw();
+    let mut frame = Vec::new();
+    let drawn = flipper_ui::slint_render::render_into(window, &mut frame).is_some();
+    screen.set_portrait_strip(false);
+    window.request_redraw();
 
-    // Nothing at all when there is no battery, as the landscape bar does: a machine
-    // on the mains has none to report, and a reading of "--%" reads as a flat pack.
-    let charge = if status.battery < 0 {
-        String::new()
-    } else if status.charging {
-        format!("{}%+", status.battery)
-    } else {
-        format!("{}%", status.battery)
-    };
-    let mut radios = String::new();
-    if status.modem_available {
-        radios.push_str(status.access_tech);
-        radios.push(' ');
+    if !drawn {
+        return None;
     }
-    if status.wifi_connected {
-        radios.push_str("wifi ");
+    let mut strip = vec![flipper_ui::Gray8::BLACK; pw * tall];
+    // The render is the panel's shape, so a row of the strip is `PANEL_W` into the frame.
+    let stride = usize::from(flipper_ui::PANEL_W);
+    for y in 0..tall {
+        for x in 0..pw {
+            if let Some(px_v) = frame.get((py + y) * stride + px + x) {
+                strip[y * pw + x] = *px_v;
+            }
+        }
     }
-    if matches!(status.ethernet, flipper_ui::Ethernet::Real) {
-        radios.push_str("eth");
-    }
-    ink(radios.trim_end(), 3);
-    let width = i32::from(TITLE.text_width(&charge));
-    ink(&charge, i32::from(long) - width - 3);
-
-    // A rule along the inside edge, as the landscape bar has under it.
-    strip.rect(0, i32::from(tall) - 1, i32::from(long), 1, flipper_ui::Gray8::BLACK);
-    strip.pixels().to_vec()
+    Some(strip)
 }
 
 /// Paint a status strip along the edge that is the app's top.
@@ -3076,8 +3843,12 @@ fn paint_status(
                 // panel and its rows run outward. The obvious mapping puts it upside
                 // down, which is how this was found.
                 flipper_ui::Rotate::Left => (y, ph - 1 - x),
-                // The right edge, the other way round.
-                flipper_ui::Rotate::Right => (pw - tall + y, ph - 1 - x),
+                // The other edge, mirrored: `turn_from_xrgb`'s right case puts the page's
+                // top on the panel's right-hand column, so the strip runs down that column
+                // and its rows go across. `pw - 1 - y` is the column and `x` the row, which
+                // is the same piece of frame `Left` covers, reflected. The mapping this
+                // replaces turned the strip a further 180 degrees.
+                flipper_ui::Rotate::Right => (pw - 1 - y, x),
             };
             if fx < pw && fy < ph {
                 frame[fy * pw + fx] = ink;
@@ -3178,8 +3949,6 @@ fn card_of(
     };
 
     flipper_ui::ui::SwitchCard {
-        // The card's title is drawn here and the name itself is an identity used
-        // by the actions, so the translation stops at this boundary.
         name: flipper_ui::strings::t(&p.name).into(),
         x: p.state.x as f32,
         y: p.state.y as f32,
@@ -3229,7 +3998,6 @@ fn apply_boot(screen: &flipper_ui::ui::Root, menu: &flipper_ui::boot_menu::BootM
     screen.set_boot_remaining(view.remaining);
     screen.set_boot_loading(view.loading);
     screen.set_boot_spin_frame(view.spin_frame);
-    screen.set_boot_booting(view.booting.as_str().into());
     screen.set_boot_buttons(demo::labels(&view.buttons));
 
     screen.set_boot_popup_open(view.popup_open);
@@ -3328,7 +4096,7 @@ fn apply_text_input(
     screen.set_kb_tab_label(input.layout.tab_label().into());
     screen.set_kb_tab_focus(input.tab_focus());
     screen.set_kb_tab_pressed(input.tab_pressed());
-    screen.set_kb_buttons(demo::labels(&["action.cancel", "", "", "", "action.done"]));
+    screen.set_kb_buttons(demo::labels(&["Cancel", "", "", "", "Done"]));
     screen.set_kb_discard(input.discard.map_or(-1, |at| at as i32));
 }
 
@@ -3415,8 +4183,8 @@ struct AppLabel {
     /// script is run through. Empty for a bundle, which is run by nothing.
     tag: String,
     status: String,
-    /// The app's own icon, a PNG kept beside its manifest, or a folder's. None for
-    /// one without.
+    /// The app's own icon, a PNG kept beside its manifest or published with its
+    /// catalogue entry, or a folder's. None for one without.
     icon: Option<std::path::PathBuf>,
     /// A folder, which without an icon of its own draws the list's folder icon.
     folder: bool,
@@ -3537,12 +4305,24 @@ fn load_icon(path: &std::path::Path) -> Option<(slint::Image, i32)> {
 /// Apps list is that screen for its folders: empty at the top, a trail inside one.
 #[cfg(feature = "slint")]
 fn app_trail(path: &[String]) -> String {
-    path.iter().map(|folder| format!("> {folder}")).collect::<Vec<_>>().join(" ")
+    path.iter()
+        .map(|folder| format!("> {}", flipper_ui::strings::t(folder)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One section of a trail, translated piece by piece: a section may itself be a
+/// trail ("Settings > System"), and each name is a catalogue lookup.
+fn trail(text: &str) -> String {
+    text.split(" > ")
+        .map(|part| flipper_ui::strings::t(part))
+        .collect::<Vec<_>>()
+        .join(" > ")
 }
 
 /// The manager's own name, which is also the trail over both of its screens.
 #[cfg(feature = "slint")]
-const MANAGER_TITLE: &str = "menu.settings.apps";
+const MANAGER_TITLE: &str = "App Manager";
 
 /// The trail over the manager's info page, under Settings where the manager lives.
 #[cfg(feature = "slint")]
@@ -3584,7 +4364,7 @@ fn offer_labels(
         .iter()
         .map(|offer| {
             let what = if offer.present(roots) {
-                "state.installed".to_string()
+                "installed".to_string()
             } else {
                 flipper_ui::app::human_size(offer.size)
             };
@@ -3595,7 +4375,7 @@ fn offer_labels(
                 // none, so only a script carries one.
                 tag: offer.runtime.clone(),
                 status: what,
-                icon: None,
+                icon: offer.icon_file.clone(),
                 folder: false,
             }
         })
@@ -3640,27 +4420,23 @@ fn apply_manager(
     // not on. On Install there is nothing left to switch to, so the word changes
     // job: it moves to the last slot and becomes the action, the same one Ok does
     // on the selected row. Which list you are on is the trail's business, above.
-    let buttons: Vec<String> = if install {
-        ["action.close", "", "", "", "action.install"]
-    } else {
-        ["action.close", "", "", "action.install", "action.view"]
+    // A notice in place of the list, offline or still looking, has nothing to install.
+    let buttons: Vec<String> = match (install, pickable) {
+        (true, true) => ["", "", "", "", "Install"],
+        (true, false) => ["", "", "", "", ""],
+        (false, _) => ["", "", "", "Install", "View"],
     }
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let tab = if install { "action.install" } else { "action.view" };
+    let tab = if install { "Install" } else { "View" };
     apply_app_list(
         screen,
         &rows,
         selected,
         &buttons,
         scroll,
-        &[
-            flipper_ui::strings::t(demo::SETTINGS.title)
-                .to_string(),
-            flipper_ui::strings::t(MANAGER_TITLE).to_string(),
-            flipper_ui::strings::t(tab).to_string(),
-        ],
+        &[demo::SETTINGS.title.into(), MANAGER_TITLE.into(), tab.into()],
     );
 }
 
@@ -3669,16 +4445,9 @@ fn apply_manager(
 #[cfg(feature = "slint")]
 fn manager_location(app: &flipper_ui::AppEntry) -> String {
     if app.shipped() {
-        return flipper_ui::strings::t("text.part_of_image").into();
+        return "Part of the image".into();
     }
-    // The folder the file actually sits in. This said `menu.main.apps/Runtimes` —
-    // the menu's id was the only name the folder had in scope — which is not a path
-    // and cannot be opened by anybody reading it.
-    let home = flipper_ui::app::home().display().to_string();
-    let mut at = flipper_ui::bundle::root().display().to_string();
-    if let Some(rest) = at.strip_prefix(&home) {
-        at = format!("~{rest}");
-    }
+    let mut at = String::from("Apps");
     for folder in &app.group {
         at.push('/');
         at.push_str(folder);
@@ -3692,23 +4461,21 @@ fn manager_location(app: &flipper_ui::AppEntry) -> String {
 fn manager_info_rows(app: &flipper_ui::AppEntry) -> Vec<flipper_ui::ui::DetailRow> {
     use flipper_ui::app::human_size;
     let fp = app.footprint();
-    // This page builds its DetailRows itself, so it translates them itself: an id
-    // in the label column drew as `detail.size` on the glass.
     let pair = |label: &str, value: String, dim: bool| flipper_ui::ui::DetailRow {
         kind: 0,
         label: flipper_ui::strings::t(label).into(),
-        value: flipper_ui::strings::t(&value).into(),
+        value: value.as_str().into(),
         percent: 0,
         dim,
     };
     let kind = if app.runtime.is_empty() {
         "AppImage".to_string()
     } else {
-        format!("{} {}", app.runtime, flipper_ui::strings::t("text.script"))
+        format!("{} script", app.runtime)
     };
     let mut rows = vec![
-        pair("detail.type", kind, false),
-        pair("detail.location", manager_location(app), false),
+        pair("Type", kind, false),
+        pair("Location", manager_location(app), false),
         flipper_ui::ui::DetailRow {
             kind: 1,
             label: "".into(),
@@ -3716,14 +4483,14 @@ fn manager_info_rows(app: &flipper_ui::AppEntry) -> Vec<flipper_ui::ui::DetailRo
             percent: 0,
             dim: false,
         },
-        pair("detail.size", human_size(fp.total()), false),
-        pair("detail.app", human_size(fp.file), true),
+        pair("Size", human_size(fp.total()), false),
+        pair("App", human_size(fp.file), true),
     ];
     if fp.data > 0 {
-        rows.push(pair("detail.data", human_size(fp.data), true));
+        rows.push(pair("Data", human_size(fp.data), true));
     }
     if fp.cache > 0 {
-        rows.push(pair("detail.cache", human_size(fp.cache), true));
+        rows.push(pair("Cache", human_size(fp.cache), true));
     }
     rows
 }
@@ -3740,13 +4507,17 @@ fn apply_app_list(
     // The folders walked into, for the trail above the list.
     path: &[String],
 ) {
+    let scrolls = rows.len() > flipper_ui::theme::count::LIST_VISIBLE_ROWS as usize;
     let items: Vec<flipper_ui::ui::ListItem> = rows
         .iter()
         .map(|row| {
             let (picture, frames) =
                 row.icon.as_deref().and_then(icon_cached).unwrap_or((Default::default(), 1));
+            let icon = row.folder || picture.size().width > 0;
+            let label =
+                flipper_ui::layout::menu_label(&row.label, &row.tag, &row.status, icon, scrolls);
             flipper_ui::ui::ListItem {
-                label: flipper_ui::strings::t(&row.label).into(),
+                label: flipper_ui::strings::t(&label).into(),
                 tag: row.tag.as_str().into(),
                 status: flipper_ui::strings::t(&row.status).into(),
                 // The list's own folder icon, which an icon.png of the folder's replaces
@@ -3780,6 +4551,17 @@ fn apply_app_list(
     )));
 }
 
+/// Put the Desktop animation on the idle screen, or take it away.
+#[cfg(feature = "slint")]
+fn show_idle_anim(screen: &flipper_ui::ui::Root, on: bool) {
+    let a = &flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION;
+    screen.set_idle_anim(on);
+    screen.set_idle_anim_x(a.x);
+    screen.set_idle_anim_y(a.y);
+    screen.set_idle_anim_w(a.w);
+    screen.set_idle_anim_h(a.h);
+}
+
 /// Copy the idle screen's own fields across, with the address list scrolled to
 /// `scroll` lines, and return where it ended up once clamped.
 #[cfg(feature = "slint")]
@@ -3796,6 +4578,12 @@ fn apply_idle(
     screen.set_profile(idle.profile.as_str().into());
     // No profiles on this machine means no row for one, and the rest moves up.
     screen.set_has_profile(flipper_ui::boot::available());
+    // Desktop Computer has the animated computer and Basic the dolphin, both with the
+    // widgets; every other profile keeps the readouts and the address list.
+    let kind = flipper_ui::boot::icon_key(&idle.profile, "");
+    show_idle_anim(screen, kind == "desktop");
+    screen.set_idle_mascot(kind == "basic");
+    screen.set_idle_classic(!matches!(kind, "desktop" | "basic"));
     // Clamped here as well as on a key: a cable coming out shortens the list, and a
     // window left past the end drew every line invisible and an empty screen.
     let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -3876,7 +4664,7 @@ fn apply_wifi(
                 layout.row_w(needs_scroll),
                 last,
             )));
-            screen.set_wifi_modal_tab(wifi::tab(wifi::VISIBLE_TAB).into());
+            screen.set_wifi_modal_tab(wifi::VISIBLE_TAB.into());
             screen.set_wifi_modal_signal(true);
             // Waiting for the sweep, which is not the same as its having come back
             // with nothing: the spinner says one and the placeholder the other.
@@ -3907,7 +4695,7 @@ fn apply_wifi(
                 &names,
                 layout.row_w(needs_scroll),
             )));
-            screen.set_wifi_modal_tab(wifi::tab(wifi::SAVED_TAB).into());
+            screen.set_wifi_modal_tab(wifi::SAVED_TAB.into());
             screen.set_wifi_modal_chevron(true);
             screen.set_wifi_modal_placeholder(match &saved {
                 // Nobody has looked yet, which reads differently from having looked
@@ -3931,7 +4719,7 @@ fn apply_wifi(
             let needs_scroll = view.content_h > layout.inner_h;
             wifi::fit_password(&mut view.rows, layout.row_w(needs_scroll));
             screen.set_wifi_detail_rows(wifi::detail_model(&view.rows));
-            screen.set_wifi_modal_tab(flipper_ui::strings::t(&d.title).into());
+            screen.set_wifi_modal_tab(d.title.as_str().into());
             screen.set_wifi_modal_selected(d.selected);
             screen.set_wifi_modal_offset(d.scroll as f32);
             screen.set_wifi_modal_bar_total(view.content_h);
@@ -3990,14 +4778,50 @@ fn png(
         screen.set_idle_pressed_slot(slot);
     }
 
+    // The Desktop Computer and Basic home screens, under that profile's name whatever this
+    // machine booted.
+    match which.as_deref() {
+        Some("desktop") => {
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Desktop Computer".into());
+            show_idle_anim(&screen, true);
+            screen.set_idle_anim_frame(select.unwrap_or(0));
+        }
+        Some("basic") => {
+            let (line, _) = flipper_ui::mascot::JOKES[0];
+            screen.set_idle_classic(false);
+            screen.set_has_profile(true);
+            screen.set_profile("Basic".into());
+            screen.set_idle_mascot(true);
+            screen.set_idle_talk(select.unwrap_or(0) > 0);
+            screen.set_idle_mouth(select == Some(2));
+            screen.set_idle_joke(line.into());
+            screen.set_idle_joke_typed(line.into());
+        }
+        _ => {}
+    }
+
     // Any menu level can be rendered on its own, which is the only way to check a
     // submenu's geometry without a device in front of you.
-    if let Some(name) = which.as_deref() {
+    if let Some(name) = which.as_deref().filter(|n| !matches!(*n, "desktop" | "basic")) {
         let net = flipper_ui::net::NetSource::spawn().get();
+        // The Network menu's 5G Modem entries come from ModemManager, which the
+        // watcher reads on a thread of its own: give it its first reading.
+        if name == "network" {
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            let _ = flipper_ui::mm::modems();
+            while flipper_ui::mm::generation() == 0 && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let menu = match name {
             "network" => &demo::NETWORK,
             "settings" => &demo::SETTINGS,
             "leds" => &demo::LEDS,
+            "power" => &demo::POWER,
+            "haptics" => &demo::HAPTICS,
+            "system-menu" => &demo::SYSTEM,
             _ => &demo::MAIN,
         };
         demo::apply_menu(&screen, menu, &net);
@@ -4019,7 +4843,7 @@ fn png(
         if name == "manager-install" {
             let (offers, pickable) = match flipper_ui::catalogue::fetch_index() {
                 Ok(offers) => (offer_labels(&offers, &flipper_ui::bundle::roots()), true),
-                Err(e) => (offer_notice(&e), false),
+                Err(e) => (offer_notice(&e.short()), false),
             };
             // Scrolled far enough to show the selected row, so a list longer than the
             // screen can be checked past its first page.
@@ -4031,8 +4855,8 @@ fn png(
             if let Some(app) = apps.get(at) {
                 let rows = manager_info_rows(app);
                 screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-                let remove = if app.shipped() { "" } else { "action.uninstall" };
-                screen.set_detail_buttons(demo::labels(&["action.back", "", "", "action.run", remove]));
+                let remove = if app.shipped() { "" } else { "Uninstall" };
+                screen.set_detail_buttons(demo::labels(&["", "", "", "Run", remove]));
                 screen.set_breadcrumb(manager_info_trail(app).as_str().into());
                 screen.set_screen(Screen::ManagerInfo);
             }
@@ -4051,15 +4875,38 @@ fn png(
             "routing" => Some(demo::Detail::Routing),
             "disk" => Some(demo::Detail::Disk),
             "battery" => Some(demo::Detail::Battery),
-            "modem" => Some(demo::Detail::Modem),
+            "modem" | "modem-device" | "modem-sim" | "modem-signal" | "modem-network"
+            | "modem-config" => Some(demo::Detail::Modem),
             "update" => Some(demo::Detail::Update),
             "profile" => Some(demo::Detail::Profile),
             _ => None,
         };
         if let Some(want) = want {
-            let open = detail::Live::open(want);
-            // The pollers are threads; give the first fetch a moment to land.
+            let mut open = detail::Live::open(want);
+            // The 5G Modem app's pages by name, and its main page's cursor by --select.
+            if let detail::Live::Modem(m) = &mut open {
+                use flipper_ui::modem::Page;
+                m.page = match name {
+                    "modem-device" => Page::Device,
+                    "modem-sim" => Page::Sim,
+                    "modem-signal" => Page::Signal,
+                    "modem-network" => Page::Network,
+                    "modem-config" => Page::Config,
+                    _ => Page::Main,
+                };
+                if m.page == Page::Main {
+                    m.selected = select.unwrap_or(0).max(0) as usize;
+                }
+            }
+            // The pollers are threads; give the first fetch a moment to land. The
+            // modem's: its focus asks ModemManager for the SIM, the bearer and the
+            // cells, and the speed needs two readings a second apart.
             std::thread::sleep(Duration::from_millis(1200));
+            if let detail::Live::Modem(m) = &open {
+                m.take_dirty();
+                std::thread::sleep(Duration::from_millis(1100));
+                m.take_dirty();
+            }
             let applying = detail::Applying::No;
             // Ethernet draws cards on its own screen rather than rows.
             if let detail::Live::Ethernet(w) = &open {
@@ -4067,15 +4914,7 @@ fn png(
                     detail::eth_links(&w.get()),
                 )));
                 screen.set_eth_selected(select.unwrap_or(0));
-                screen.set_breadcrumb(
-                    format!(
-                        "> {} > {}",
-                        flipper_ui::strings::t("menu.main.network"),
-                        flipper_ui::strings::t("menu.network.ethernet")
-                    )
-                    .as_str()
-                    .into(),
-                );
+                screen.set_breadcrumb("> Network > Ethernet".into());
                 screen.set_screen(Screen::Ethernet);
             }
             // The two update screens read the build server in a thread. A frame of
@@ -4083,7 +4922,7 @@ fn png(
             // answer, bounded: a server that is down still gets its frame.
             let loading = |open: &detail::Live| match open {
                 detail::Live::Update(u) => u.loading(),
-                detail::Live::Profile(p) => p.loading(),
+                detail::Live::Profile(p) => p.loading() || p.checking_parts(),
                 _ => false,
             };
             let until = std::time::Instant::now() + Duration::from_secs(30);
@@ -4096,13 +4935,14 @@ fn png(
                 screen.set_detail_qr(
                     open.qr_lines().and_then(|l| detail::qr_image(&l)).unwrap_or_default(),
                 );
-                screen.set_detail_buttons(demo::labels(&["action.back", "", "", "", ""]));
+                screen.set_detail_buttons(demo::labels(&["", "", "", "", ""]));
             } else {
                 screen.set_detail_buttons(demo::labels(
                     &open.buttons(&applying, select.unwrap_or(0)),
                 ));
             }
             screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+            screen.set_detail_selected(open.selected_row());
             screen.set_detail_asides(open.asides());
             screen.set_detail_offset(select.unwrap_or(0));
             let (at_start, at_end) = open.chevron_ends();
@@ -4111,8 +4951,9 @@ fn png(
             // Routing info and 5G Modem live under Network, the rest under
             // Settings, which is what the real breadcrumb derives from the stack.
             let parent = match want {
-                demo::Detail::Routing | demo::Detail::Modem | demo::Detail::Ethernet => "menu.main.network",
-                _ => "menu.main.settings",
+                demo::Detail::Routing | demo::Detail::Modem | demo::Detail::Ethernet => "Network",
+                demo::Detail::Battery => "Settings > Power",
+                _ => "Settings > System",
             };
             let leaf = match want {
                 demo::Detail::Revisions => {
@@ -4120,15 +4961,21 @@ fn png(
                 }
                 _ => want.title().to_string(),
             };
-            if !matches!(open, detail::Live::Ethernet(_)) {
+            let leaf = match &open {
+                detail::Live::Modem(m) if m.page != flipper_ui::modem::Page::Main => {
+                    format!("{leaf} > {}", m.page.title())
+                }
+                _ => leaf,
+            };
+            if let Some(m) = open.modem_main() {
+                detail::apply_modem(&screen, m);
                 screen.set_breadcrumb(
-                    format!(
-                        "> {} > {}",
-                        flipper_ui::strings::t(parent),
-                        flipper_ui::strings::t(&leaf)
-                    )
-                    .as_str()
-                    .into(),
+                    format!("> {} > {}", trail(parent), trail(&leaf)).as_str().into(),
+                );
+                screen.set_screen(Screen::Modem);
+            } else if !matches!(open, detail::Live::Ethernet(_)) {
+                screen.set_breadcrumb(
+                    format!("> {} > {}", trail(parent), trail(&leaf)).as_str().into(),
                 );
                 screen.set_screen(Screen::Detail);
             }
@@ -4156,17 +5003,17 @@ fn png(
                 flipper_ui::font::wrap(&wifi::whole(stderr), DIALOG_TEXT_W, DIALOG_MAX_LINES);
             let lines: Vec<slint::SharedString> = lines.iter().map(|l| l.as_str().into()).collect();
             screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(lines)));
-            screen.set_modal_left("action.back".into());
+            screen.set_modal_left("Back".into());
         }
         screen.set_screen(Screen::TextInput);
     }
     if modal {
         screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(vec![
             slint::SharedString::from("To use 5G Modem you need"),
-            slint::SharedString::from("to turn off Airplane mode"),
+            slint::SharedString::from("to turn off Airplane Mode"),
         ])));
-        screen.set_modal_left("action.cancel".into());
-        screen.set_modal_right("action.turn_off".into());
+        screen.set_modal_left("Cancel".into());
+        screen.set_modal_right("Turn Off".into());
     }
     slint::platform::update_timers_and_animations();
 
@@ -4296,6 +5143,16 @@ fn panel(
     let mut pad =
         if headless || wayland { None } else { flipper_ui::evdev::TouchpadSource::open().ok() };
     let mut buzz = if headless || wayland { None } else { flipper_ui::haptic::Haptic::open().ok() };
+    // The LEDs are ours for the life of the process, on the same terms: the group
+    // settings first, since the network LEDs' colours are worked out under them.
+    // On a thread: the saved settings are in the metadata partition, which takes
+    // sudo and a fifth of a second to read, and at boot waits for udev.
+    if !headless && !wayland {
+        let _ = std::thread::Builder::new().name("leds-restore".into()).spawn(|| {
+            flipper_ui::leds::restore();
+            flipper_ui::net_leds::start();
+        });
+    }
 
     // The browser view is a second sink over the same frames and a second source
     // of the same key events, so nothing downstream can tell a remote click from
@@ -4443,7 +5300,11 @@ fn panel(
         /// Nobody has opened the tab yet.
         Closed,
         /// A thread is fetching the index.
-        Opening(std::sync::mpsc::Receiver<Result<Vec<flipper_ui::catalogue::Listing>, String>>),
+        Opening(
+            std::sync::mpsc::Receiver<
+                Result<Vec<flipper_ui::catalogue::Listing>, flipper_ui::catalogue::Unavailable>,
+            >,
+        ),
         /// What is on offer.
         Open(Vec<flipper_ui::catalogue::Listing>),
         /// Asked, and the answer was no. Why is on the notice row that replaced the
@@ -4526,6 +5387,10 @@ fn panel(
     // milliseconds at best and the render loop cannot wait on it.
     let net = flipper_ui::net::NetSource::spawn();
     let mut net_now = net.get();
+    // The Network menu's `5G Modem` entries as last drawn, so a change in what
+    // ModemManager says redraws the menu only when an entry reads differently: the
+    // signal moving every few seconds is not one.
+    let mut modem_entries = demo::modem_entries();
 
     // The blocking dialog, when one is open. `right` is what the run key does; the
     // left key always just closes.
@@ -4536,11 +5401,13 @@ fn panel(
         act: DialogAct,
     }
     // What the dialog's right button does. Only one dialog has one so far: the
-    // airplane block, whose "Turn off" clears airplane mode and then proceeds to
+    // airplane block, whose "Turn Off" clears airplane mode and then proceeds to
     // the row that was blocked.
     #[derive(PartialEq)]
     enum DialogAct {
         None,
+        /// No buttons drawn, Back closes it (the Not implemented stub). The opening row's icon.
+        Notice(i32),
         ClearAirplane,
         InstallDeps,
         /// Remove the app at this index of the list, once the person has said so.
@@ -4551,6 +5418,8 @@ fn panel(
         Rollback,
         /// Update a modified profile, losing its changes outside /etc.
         ForceUpdate,
+        /// Move the M.2 modem to the other SIM card and restart it.
+        SimSwitch,
     }
     let mut dialog: Option<Dialog> = None;
     // A dialog that only reports, and when it closes by itself: the lines it was
@@ -4727,7 +5596,7 @@ fn panel(
                 eprintln!("app            {name} {why}");
                 let mut lines = vec![name];
                 lines.extend(dialog_wrap(&why.split(' ').map(str::to_string).collect::<Vec<_>>()));
-                dialog = Some(Dialog { lines, left: "action.back", right: "", act: DialogAct::None });
+                dialog = Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None });
             } else if let Some(entry) = apps.get(at as usize).cloned() {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let for_check = entry.clone();
@@ -4743,6 +5612,12 @@ fn panel(
                 // succeeds: an app waiting on an install is something the user set
                 // going, and its card is how they get back to the question.
                 recents.open(&entry.name, flipper_ui::switcher::Kind::App);
+                // Where Back from the app, or from its install, comes back to: the
+                // step it was started from, which in the manager is the info page.
+                launched_from = match screen.get_screen() {
+                    from @ (Screen::Manager | Screen::ManagerInfo) => from,
+                    _ => Screen::Apps,
+                };
                 deps = Some(Deps::Checking(at, rx));
                 deps_log.clear();
                 deps_offset = 0;
@@ -4772,15 +5647,7 @@ fn panel(
         () => {{
             let menu = stack.last().unwrap().0;
             demo::apply_menu(&screen, menu, &net_now);
-            screen.set_breadcrumb(
-                if menu.title.is_empty() {
-                String::new()
-            } else {
-                format!("> {}", flipper_ui::strings::t(menu.title))
-            }
-                    .as_str()
-                    .into(),
-            );
+            screen.set_breadcrumb(demo::menu_trail(menu).as_str().into());
             screen.set_screen(Screen::Menu);
         }};
     }
@@ -4925,6 +5792,8 @@ fn panel(
 
     let flash = Duration::from_millis(timing::PRESS_FLASH_MS as u64);
     let mut press = Flash::default();
+    // The menu's soft key labels as last drawn, which follow the selected row.
+    let mut menu_labels_shown = demo::SOFT_LABELS;
     // Which soft slot is showing its pressed state, and what to do when the flash
     // ends. The prototype flashes first and acts after: `btn.press()`, then a 30ms
     // timer calls `release()` and the handler. Acting immediately would switch the
@@ -4941,6 +5810,9 @@ fn panel(
     // The bar polls sysfs on its own cadence and only reports a change, so an
     // unchanged battery reading never dirties the screen.
     let mut status = flipper_ui::StatusSource::new(Duration::from_secs(1));
+    let mut hdmi_live: Option<flipper_ui::watch::Watch<String>> = None;
+    let mut talk = flipper_ui::mascot::Talk::new(0);
+    let mut talk_fresh = true;
     // Merged queue so panel buttons and browser clicks take the same path.
     let mut pending_input: Vec<flipper_ui::KeyEvent> = Vec::new();
     // The browser view's presses, kept apart only so a console app in front can tell
@@ -5057,13 +5929,12 @@ fn panel(
     // can be turned the same way and still want their own.
     #[cfg(feature = "wayland")]
     let mut strip_for: Option<(String, flipper_ui::Rotate)> = None;
+    // The app recording the panel, while one is: every frame committed goes to it too.
+    #[cfg(feature = "wayland")]
+    let mut rec_tap: Option<flipper_ui::screen_rec::Tap> = None;
     // What a canvas app costs, per second while one is sending. The pixels arrive in
     // the panel's own format, are expanded to RGB for Slint and reduced again on the
     // way out, and the question is what that is worth.
-    // The last status the poller produced, kept because a turned app's bar is drawn
-    // here rather than by Slint, and it needs the same numbers.
-    #[cfg(feature = "wayland")]
-    let mut last_status = flipper_ui::Status::default();
     #[cfg(feature = "wayland")]
     let mut app_frames: u32 = 0;
     #[cfg(feature = "wayland")]
@@ -5100,6 +5971,8 @@ fn panel(
     // wants it. The kernel's events are only a signal. The port is read once they
     // settle, which is after the contract is in place.
     let usb_watch = flipper_ui::usb_pd::Watch::spawn();
+    // Steers the source while charging; paused while the popup changes the port.
+    let charging = flipper_ui::charging::Charging::spawn();
     const USB_SETTLE: Duration = Duration::from_millis(500);
     // Off for now: the question is only asked from the Settings row.
     const USB_ASK_ON_PLUG: bool = false;
@@ -5227,7 +6100,134 @@ fn panel(
         };
     }
 
+    // Open one of the detail screens from the menu row under the cursor.
+    macro_rules! open_detail {
+        ($which:expr) => {{
+            let which: demo::Detail = $which;
+            // A `5G Modem` entry opens its own modem.
+            live = Some(if which == demo::Detail::Modem {
+                detail::Live::modem(demo::modem_key(&demo::rows(stack.last().unwrap().0), selected))
+            } else {
+                detail::Live::open(which)
+            });
+            parked = None;
+            detail_offset = 0;
+            detail_qr = false;
+            // Build the rows now rather than waiting for the poller: its first fetch
+            // can equal the value the watch started with, in which case it never
+            // reports dirty and the previous screen's rows would stay.
+            detail_dirty = true;
+            applying = detail::Applying::No;
+            apply_rx = None;
+            // Push the crumb so the trail reads "> Settings > Battery info", which is
+            // what the prototype's stack-derived breadcrumb gives.
+            stack.last_mut().unwrap().1 = selected;
+            stack.last_mut().unwrap().2 = scroll;
+            let trail = demo::crumb(&stack, which.title());
+            screen.set_breadcrumb(trail.as_str().into());
+            screen.set_screen(match which {
+                demo::Detail::Ethernet => Screen::Ethernet,
+                demo::Detail::Modem => Screen::Modem,
+                _ => Screen::Detail,
+            });
+            eprintln!("detail         {}", which.title());
+        }};
+    }
+
+    // Turn Debug Mode, which adds or drops rows above its own and in the main menu, so
+    // each level of the stack, the open one included, is pointed back at the row it
+    // had selected. The Debug Mode row and the System Update page both come here.
+    macro_rules! set_debug {
+        ($on:expr) => {{
+            let on: bool = $on;
+            let top = stack.last_mut().unwrap();
+            (top.1, top.2) = (selected, scroll);
+            let held: Vec<_> = stack
+                .iter()
+                .map(|(menu, sel, _)| demo::rows(menu).get(*sel as usize).copied())
+                .collect();
+            flipper_ui::settings::set_debug_mode(on);
+            eprintln!("settings       debug mode {}", if on { "on" } else { "off" });
+            for ((menu, sel, scroll), row) in stack.iter_mut().zip(held) {
+                let Some(row) = row else { continue };
+                if let Some(at) = demo::rows(menu).iter().position(|r| std::ptr::eq(*r, row)) {
+                    let moved = at as i32 - *sel;
+                    *sel += moved;
+                    *scroll = (*scroll + moved).max(0);
+                }
+            }
+            (_, selected, scroll) = *stack.last().unwrap();
+            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+        }};
+    }
+
+    // Flip a toggle row. Debug Mode adds or drops rows above it and in the main menu,
+    // so each level of the stack, the open one included, is pointed back at the row
+    // it had selected.
+    macro_rules! toggle {
+        ($row:expr) => {{
+            match $row.act {
+                demo::Act::DebugMode => set_debug!(!flipper_ui::settings::debug_mode()),
+                _ => {
+                    net.set_airplane(!net_now.airplane);
+                    // Back on, every modem starts its search afresh.
+                    if net_now.airplane {
+                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
+                    }
+                }
+            }
+        }};
+    }
+
+    // The home screen, from wherever we are: what Back would drop on the way out of
+    // each screen, dropped at once, and the menu back to its top. Esc does this from
+    // our own screens, and an app does it with `POST /home` for an Esc it leaves.
+    macro_rules! go_home {
+        () => {{
+            close_boot!();
+            live = None;
+            parked = None;
+            detail_qr = false;
+            eth_open = false;
+            eth_scroll = 0.0;
+            wifi_live = None;
+            wifi_op = None;
+            wifi_toast = None;
+            wifi_modal = wifi::Modal::None;
+            app_path.clear();
+            app_selected = 0;
+            app_scroll = 0;
+            mgr_info = None;
+            // An install keeps going and its card leads back to the log, as when Back
+            // leaves it; a finished one goes, with the card of a failure.
+            match deps.take() {
+                Some(stage @ Deps::Installing(..)) if !deps_detached => {
+                    deps = Some(stage);
+                    stash_front(&mut recents, pending_app!().map(str::to_string), &frame);
+                    deps_detached = true;
+                }
+                Some(Deps::Done(idx, Err(_))) if !deps_detached => {
+                    if let Some(entry) = apps.get(idx as usize) {
+                        recents.close(&entry.name);
+                    }
+                }
+                Some(Deps::Done(..)) if !deps_detached => {}
+                other => deps = other,
+            }
+            stack.truncate(1);
+            (_, selected, scroll) = stack[0];
+            demo::apply_menu(&screen, stack[0].0, &net_now);
+            screen.set_breadcrumb("".into());
+            screen.set_screen(Screen::Idle);
+            window.request_redraw();
+        }};
+    }
+
     loop {
+        // The app in front asked for the background: for Back on its first step, or,
+        // when true, for an Esc it left, which lands on the home screen.
+        #[cfg(feature = "wayland")]
+        let mut asked_leave: Option<bool> = None;
         // A desktop handing a bundle over: list it, start it or front it, and answer.
         // The reply says what was accepted, not what came of it: the outcome shows on
         // the panel as it does for a launch from the list.
@@ -5248,10 +6248,7 @@ fn panel(
                             .as_deref()
                             .filter(|_| wl_drawn && kb.is_none() && usb_ask.is_none())
                             .and_then(|name| wl_apps.iter().find(|a| a.name == name))
-                            .filter(|a| {
-                                let started = a.session.pid();
-                                pid == started || flipper_ui::app::ancestors(pid).contains(&started)
-                            });
+                            .filter(|a| a.owns(pid));
                         if let Some(app) = asker {
                             eprintln!("app            {} asks for text", app.name);
                             kb = Some(flipper_ui::keyboard::TextInput::new(&title, &text));
@@ -5271,6 +6268,63 @@ fn panel(
                     #[cfg(not(feature = "wayland"))]
                     {
                         let _ = (title, text, pid);
+                        req.refused("no app is in front");
+                    }
+                    continue;
+                }
+                flipper_ui::ipc::Request::Leave { pid, home } => {
+                    // Only from the app in front, the one the Back it answers went to.
+                    #[cfg(feature = "wayland")]
+                    {
+                        let asker = wl_front
+                            .as_deref()
+                            .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                            .filter(|a| a.owns(pid));
+                        if asker.is_some() {
+                            asked_leave = Some(home);
+                            req.done();
+                        } else {
+                            req.refused("only the app in front can leave");
+                        }
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        let _ = (pid, home);
+                        req.refused("no app is in front");
+                    }
+                    continue;
+                }
+                flipper_ui::ipc::Request::ScreenRecord { pid } => {
+                    // From the app in front, which goes to the background as it is
+                    // answered so that what it records is the screen underneath.
+                    #[cfg(feature = "wayland")]
+                    {
+                        let asker = wl_front
+                            .as_deref()
+                            .filter(|_| rec_tap.is_none())
+                            .and_then(|name| wl_apps.iter().find(|a| a.name == name))
+                            .filter(|a| a.owns(pid))
+                            .map(|a| a.name.clone());
+                        match asker {
+                            Some(name) => match req
+                                .stream()
+                                .and_then(|s| flipper_ui::screen_rec::Tap::new(s, name.clone()))
+                            {
+                                Ok(tap) => {
+                                    eprintln!("app            {name} records the panel");
+                                    rec_tap = Some(tap);
+                                    asked_leave = Some(false);
+                                    screen.set_recording(true);
+                                    strip_for = None;
+                                }
+                                Err(e) => eprintln!("app            {name} cannot record: {e}"),
+                            },
+                            None => req.refused("only the app in front can record, one at a time"),
+                        }
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        let _ = pid;
                         req.refused("no app is in front");
                     }
                     continue;
@@ -5311,6 +6365,22 @@ fn panel(
                 Opened::Queued => req.ok(&format!("queued {name}")),
                 Opened::Starting => req.ok(&format!("starting {name}")),
                 Opened::Refused => req.err(&format!("{name} cannot start; the panel says why")),
+            }
+        }
+
+        // A recording ends when its app hangs up or quits. Its app coming back to the
+        // front holds it, before that app's first frame is committed, so the recorder
+        // never films itself.
+        #[cfg(feature = "wayland")]
+        if let Some(tap) = rec_tap.as_mut() {
+            let quit = !wl_apps.iter().any(|a| a.name == tap.owner());
+            if quit || tap.over() {
+                eprintln!("app            {} stops recording the panel", tap.owner());
+                rec_tap = None;
+                screen.set_recording(false);
+                strip_for = None;
+            } else {
+                tap.front(wl_front.as_deref());
             }
         }
 
@@ -5512,16 +6582,40 @@ fn panel(
         if let Some(now) = status.poll() {
             #[cfg(feature = "wayland")]
             {
-                last_status = now;
-                // The bar an app wears over its own frame is drawn from this, so it is
-                // worth lifting again now and not before.
+                // The bar an app wears over its own frame is drawn from the scene's own
+                // numbers, so it is worth lifting again once they have changed.
                 strip_for = None;
             }
             apply_status(&screen, now);
+            // The Ethernet row follows the bar: no watcher says when a cable goes in.
+            if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+                && screen.get_screen() == Screen::Menu
+            {
+                demo::apply_menu(&screen, &demo::NETWORK, &net_now);
+            }
             eprintln!(
                 "status         battery {}% charging={} eth={:?} wifi={} modem={}",
                 now.battery, now.charging, now.ethernet, now.wifi_connected, now.modem_available
             );
+        }
+        // The Desktop card follows the HDMI cable. Started while the card is up, kept
+        // under the deck, dropped anywhere else.
+        match screen.get_screen() {
+            Screen::Menu if screen.get_menu_head_card() => {
+                let w = hdmi_live.get_or_insert_with(|| {
+                    flipper_ui::watch::Watch::spawn(
+                        "watch-hdmi",
+                        Duration::from_secs(1),
+                        String::new(),
+                        demo::hdmi_info,
+                    )
+                });
+                if w.take_dirty() {
+                    screen.set_menu_head_info(w.get().as_str().into());
+                }
+            }
+            Screen::Switcher => {}
+            _ => hdmi_live = None,
         }
 
         // The browser view's retry is machine work too: a port busy at startup frees
@@ -5617,7 +6711,7 @@ fn panel(
                         eprintln!("usb power      not changed: {e}");
                         dialog = Some(Dialog {
                             lines: vec!["Could not change".into(), "USB-C1 power output".into()],
-                            left: "action.back",
+                            left: "Back",
                             right: "",
                             act: DialogAct::None,
                         });
@@ -5635,15 +6729,9 @@ fn panel(
                     if let Some(entry) = apps.get(idx as usize) {
                         {
                             let _ = entry;
-                            // Back to whichever list started it. The manager starts
-                            // apps from an app's info page, and Back belongs on the
-                            // list rather than on the page it was pressed from.
-                            if matches!(screen.get_screen(), Screen::Manager | Screen::ManagerInfo)
-                            {
-                                launched_from = Screen::Manager;
+                            // Back comes back to where begin_app! said it was started.
+                            if matches!(launched_from, Screen::Manager | Screen::ManagerInfo) {
                                 mgr_dirty = true;
-                            } else {
-                                launched_from = Screen::Apps;
                             }
                             #[cfg(feature = "wayland")]
                             {
@@ -5682,7 +6770,7 @@ fn panel(
                     dialog = Some(Dialog {
                         lines,
                         left: "Cancel",
-                        right: "action.install",
+                        right: "Install",
                         act: DialogAct::InstallDeps,
                     });
                     deps = Some(Deps::Asking(idx, m));
@@ -5758,6 +6846,15 @@ fn panel(
             }
         }
 
+        // Debug Mode, from the System Update page.
+        #[cfg(feature = "remote")]
+        if let Some(on) = web.as_ref().and_then(|view| view.take_debug()) {
+            if on != flipper_ui::settings::debug_mode() {
+                set_debug!(on);
+                window.request_redraw();
+            }
+        }
+
         // An app the page asked to start. Taken out of the borrow first, because
         // starting one touches half the loop's state, and then run through exactly
         // the path a key press takes: the runtime check and the question about
@@ -5792,8 +6889,8 @@ fn panel(
                     mgr_dirty = true;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("apps           catalogue: {e}");
-                    mgr_offers = offer_notice(&e);
+                    eprintln!("apps           catalogue: {e:?}");
+                    mgr_offers = offer_notice(&e.short());
                     mgr_pickable = false;
                     shop = Shop::Shut;
                     mgr_dirty = true;
@@ -5881,12 +6978,12 @@ fn panel(
                             // to "installed" either way, but a download that ends in
                             // the dialog simply vanishing reads as one that gave up.
                             // It closes by itself once read, since nothing is asked.
-                            let lines = vec![name, "state.installed".into()];
+                            let lines = vec![name, "installed".into()];
                             notice = Some((
                                 lines.clone(),
                                 Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
                             ));
-                            Some(Dialog { lines, left: "action.back", right: "", act: DialogAct::None })
+                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
                         }
                         Err(e) => {
                             eprintln!("apps           {name} not installed: {e}");
@@ -5894,7 +6991,7 @@ fn panel(
                                 e.split(' ').map(str::to_string).collect::<Vec<_>>();
                             let mut lines = vec![name];
                             lines.extend(dialog_wrap(&words));
-                            Some(Dialog { lines, left: "action.back", right: "", act: DialogAct::None })
+                            Some(Dialog { lines, left: "Back", right: "", act: DialogAct::None })
                         }
                     };
                 }
@@ -5936,31 +7033,46 @@ fn panel(
         }
 
         // The host compositor runs with no input devices at all: flipctl holds the
-        // buttons, so every press is forwarded, physical and simulated alike. That is
-        // the whole of the forwarding policy now, with no allowlist, no held-key rule
-        // and nothing to decide about what the kernel may already have delivered.
+        // buttons, so every press is forwarded, physical and simulated alike, but for
+        // AppSwitch, and Back to an app that does not take it. Those two are what
+        // sends an app to the background, and an app that takes Back asks for that
+        // itself when it has no step left to go back.
         // Not while the USB-C question is up: it has the panel and the keys.
         #[cfg(feature = "wayland")]
         if let Some(front) =
             wl_front.clone().filter(|_| usb_ask.is_none() && !matches!(kb_for, KbFor::App { .. }))
         {
-            let mut leave = None;
+            let mut leave = asked_leave.map(|home| if home { Away::Home } else { Away::Back });
+            let takes_back = wl_apps.iter().any(|a| a.name == front && a.takes_back);
             for event in pending_input.drain(..).chain(pending_remote.drain(..)) {
                 if keylog {
                     eprintln!("key            {:?} down={} to {front}", event.key, event.down);
                 }
                 match event.key {
-                    FlipperKey::Back | FlipperKey::AppSwitch => {
+                    FlipperKey::AppSwitch => {
                         if event.down {
-                            leave = Some(event.key == FlipperKey::AppSwitch);
+                            leave = Some(Away::Deck);
+                        }
+                    }
+                    FlipperKey::Back if !takes_back => {
+                        if event.down {
+                            leave.get_or_insert(Away::Back);
                         }
                     }
                     key => {
                         if let Some(app) = wl_apps.iter_mut().find(|a| a.name == front) {
-                            app.session.key(u32::from(key.to_evdev()), event.down);
-                            wl_held.retain(|k| *k != key);
+                            // A portrait app's directions are its own: the compositor turns
+                            // its frame onto the glass, so the panel's up is the page's
+                            // right and the d-pad has to turn with it. `Ok` and the soft
+                            // row are named buttons and pass through untouched.
+                            let sent = app.rotate.turn_key(key);
+                            app.session.key(u32::from(sent.to_evdev()), event.down);
+                            // What the app was given is what has to come back up: a held
+                            // direction is tracked turned, or the release lands on a key
+                            // the app never saw held.
+                            wl_held.retain(|k| *k != sent);
                             if event.down {
-                                wl_held.push(key);
+                                wl_held.push(sent);
                             }
                             // The frame this press causes is the one being waited for,
                             // so the app is quick again before it draws rather than a
@@ -6010,6 +7122,9 @@ fn panel(
                         {
                             eprintln!("app            frame not shown: {e}");
                         }
+                    }
+                    if let Some(tap) = rec_tap.as_mut() {
+                        tap.frame(Some(&front), ready, PANEL_W, PANEL_H);
                     }
                     // The browser view shows the panel, so it gets the same frame, and
                     // only while somebody is looking.
@@ -6077,9 +7192,16 @@ fn panel(
                 } else {
                     // Turned: the bar has to be drawn to the length it will occupy,
                     // which is the panel's height, so the rendered one cannot be reused.
-                    status_long = PANEL_H;
-                    status_strip = portrait_status(&last_status, PANEL_H);
-                    true
+                    // Nothing is replaced when the render fails, so the pair stays whole
+                    // and the next turn tries again.
+                    match portrait_status(&window, &screen, PANEL_H) {
+                        Some(strip) => {
+                            status_long = PANEL_H;
+                            status_strip = strip;
+                            true
+                        }
+                        None => false,
+                    }
                 };
                 if lifted {
                     strip_for = Some((front.clone(), turn));
@@ -6134,23 +7256,33 @@ fn panel(
                 window.request_redraw();
             }
 
-            if let Some(deck) = leave {
+            if let Some(away) = leave {
                 // Left running, not stopped: an app in the background is the point of
                 // a switcher, and its output keeps drawing for its card.
                 eprintln!("app            {front} to the background");
+                // Released before it goes: the Back it asked to leave on is usually
+                // still down, and a release that came to us instead would leave the
+                // key held in the app, which its client repeats.
+                if let Some(app) = wl_apps.iter_mut().find(|a| a.name == front) {
+                    for key in wl_held.drain(..) {
+                        app.session.key(u32::from(key.to_evdev()), false);
+                    }
+                }
                 wl_front = None;
                 window.request_redraw();
-                if deck {
+                match away {
                     // The deck opens over the screen the app was started from, not
                     // over the app: Back from the deck is the way out, and it must
                     // not land back inside what it was opened over.
-                    before_switcher = launched_from;
-                    swallow_release = Some(FlipperKey::AppSwitch);
-                    switcher = Some(flipper_ui::switcher::Switcher::open(&recents, true));
-                    switch_dirty = true;
-                    screen.set_screen(Screen::Switcher);
-                } else {
-                    screen.set_screen(launched_from);
+                    Away::Deck => {
+                        before_switcher = launched_from;
+                        swallow_release = Some(FlipperKey::AppSwitch);
+                        switcher = Some(flipper_ui::switcher::Switcher::open(&recents, true));
+                        switch_dirty = true;
+                        screen.set_screen(Screen::Switcher);
+                    }
+                    Away::Back => screen.set_screen(launched_from),
+                    Away::Home => go_home!(),
                 }
             }
 
@@ -6274,13 +7406,16 @@ fn panel(
             // the keyboard's own. Done and Cancel answer the app.
             #[cfg(feature = "wayland")]
             if matches!(kb_for, KbFor::App { .. }) {
-                if !event.down && wl_held.contains(&event.key) {
-                    wl_held.retain(|k| *k != event.key);
+                if !event.down {
                     let front = wl_front.as_deref();
                     if let Some(app) = wl_apps.iter_mut().find(|a| Some(a.name.as_str()) == front) {
-                        app.session.key(u32::from(event.key.to_evdev()), false);
+                        let sent = app.rotate.turn_key(event.key);
+                        if wl_held.contains(&sent) {
+                            wl_held.retain(|k| *k != sent);
+                            app.session.key(u32::from(sent.to_evdev()), false);
+                            continue;
+                        }
                     }
-                    continue;
                 }
                 let Some(input) = kb.as_mut() else { continue };
                 if !event.down {
@@ -6411,12 +7546,15 @@ fn panel(
             // proves the labels line up with the hardware instead of us
             // assuming it.
             let slot = FlipperKey::SOFT_ROW.iter().position(|k| *k == event.key);
+            let menu_labels = demo::menu_labels(
+                demo::rows(stack.last().unwrap().0).get(selected as usize).copied(),
+            );
             match slot {
-                Some(i) if demo::SOFT_LABELS[i].is_empty() => {
+                Some(i) if menu_labels[i].is_empty() => {
                     eprintln!("key {} -> slot {i}, no label", event.key.name())
                 }
                 Some(i) => {
-                    eprintln!("key {} -> slot {i} \"{}\"", event.key.name(), demo::SOFT_LABELS[i])
+                    eprintln!("key {} -> slot {i} \"{}\"", event.key.name(), menu_labels[i])
                 }
                 None => eprintln!("key {}", event.key.name()),
             }
@@ -6429,8 +7567,7 @@ fn panel(
 
             // A labelled soft key must do something, or the label is a lie.
             let on_menu_now = screen.get_screen() == Screen::Menu;
-            let labels: &[&str; 5] =
-                if on_menu_now { &demo::SOFT_LABELS } else { &demo::IDLE_LABELS };
+            let labels: &[&str; 5] = if on_menu_now { &menu_labels } else { &demo::IDLE_LABELS };
             let labelled_soft = slot.is_some_and(|i| !labels[i].is_empty());
 
             // Tab belongs to the system, not to whatever is in front. It is
@@ -6485,6 +7622,37 @@ fn panel(
                 continue;
             }
 
+            // Esc goes home from any of our screens, at any depth, where Back goes one
+            // step. It drops at once what Back would drop on the way out of each. A
+            // dialog answers Esc with its own button, and nothing still running is
+            // left: a profile update, a dependency check, a boot menu action or a boot
+            // under way. Acted on at once:
+            // the slot carries no label, so there is no press to show first.
+            if event.key == FlipperKey::Escape
+                && dialog.is_none()
+                && matches!(
+                    screen.get_screen(),
+                    Screen::Menu
+                        | Screen::Detail
+                        | Screen::Ethernet
+                        | Screen::Wifi
+                        | Screen::Modem
+                        | Screen::Boot
+                        | Screen::Apps
+                        | Screen::AppLog
+                        | Screen::Manager
+                        | Screen::ManagerInfo
+                )
+                && !matches!(&live, Some(detail::Live::Profile(p)) if p.busy())
+                && !matches!(deps.as_ref().filter(|_| !deps_detached), Some(Deps::Checking(..)))
+                && (screen.get_screen() != Screen::Boot
+                    || boot.as_ref().is_some_and(|m| m.can_leave()))
+            {
+                go_home!();
+                eprintln!("screen         idle (esc)");
+                continue;
+            }
+
             // The dependency flow owns the keys while it is on screen. Its dialog
             // goes through the normal dialog path below; the log does not, because
             // it scrolls.
@@ -6516,7 +7684,7 @@ fn panel(
                                     &frame,
                                 );
                                 deps_detached = true;
-                                screen.set_screen(Screen::Apps);
+                                screen.set_screen(launched_from);
                                 eprintln!("app            left the install log; it keeps going");
                             }
                             _ => {}
@@ -6545,7 +7713,7 @@ fn panel(
                                     // than guess at what was needed.
                                     _ => {
                                         deps = None;
-                                        screen.set_screen(Screen::Apps);
+                                        screen.set_screen(launched_from);
                                     }
                                 }
                             }
@@ -6560,7 +7728,7 @@ fn panel(
                                         recents.close(&entry.name);
                                     }
                                 }
-                                screen.set_screen(Screen::Apps);
+                                screen.set_screen(launched_from);
                             }
                             // A successful install runs the app it was for.
                             FlipperKey::Ok | FlipperKey::Run if ok => {
@@ -6568,16 +7736,13 @@ fn panel(
                                 if let Some(entry) = apps.get(idx as usize) {
                                     {
                                         let _ = entry;
-                                        // Back to whichever list started it, which for
-                                        // the manager is the list and not the info page.
+                                        // Back comes back to where begin_app! said it
+                                        // was started, not to this log.
                                         if matches!(
-                                            screen.get_screen(),
+                                            launched_from,
                                             Screen::Manager | Screen::ManagerInfo
                                         ) {
-                                            launched_from = Screen::Manager;
                                             mgr_dirty = true;
-                                        } else {
-                                            launched_from = Screen::Apps;
                                         }
                                         #[cfg(feature = "wayland")]
                                         {
@@ -6624,7 +7789,12 @@ fn panel(
             // anything. Both buttons flash for 30ms before acting.
             if dialog.is_some() {
                 match event.key {
-                    FlipperKey::Escape | FlipperKey::Back => {
+                    // Not with no button to say so: that is a download showing its
+                    // progress, and it is still running.
+                    FlipperKey::Escape | FlipperKey::Back
+                        if !dialog.as_ref().unwrap().left.is_empty()
+                            || matches!(dialog.as_ref().unwrap().act, DialogAct::Notice(_)) =>
+                    {
                         press.button(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
                     FlipperKey::Ok | FlipperKey::Run
@@ -6770,8 +7940,23 @@ fn panel(
                                         Some(wifi::Modal::Saved(wifi::List::default()))
                                     }
                                     // wifi.js has no flow behind the hidden-network
-                                    // row either. The entry point is there to be
-                                    // seen; pressing it does nothing.
+                                    // row either. Say so, as the menu does for its
+                                    // unported rows: a row that swallows the key
+                                    // looks like a bug.
+                                    Some(wifi::Act::Hidden) => {
+                                        let row = &page[wifi_selected as usize];
+                                        dialog = Some(Dialog {
+                                            lines: vec![
+                                                row.text.clone().into(),
+                                                "Not implemented".into(),
+                                            ],
+                                            left: "",
+                                            right: "",
+                                            // The Wi-Fi row's icon.
+                                            act: DialogAct::Notice(12),
+                                        });
+                                        None
+                                    }
                                     _ => None,
                                 };
                                 wifi_dirty = true;
@@ -6907,11 +8092,26 @@ fn panel(
                 continue;
             }
 
+            // Back closes the dolphin's bubble on Basic.
+            if screen.get_screen() == Screen::Idle
+                && matches!(event.key, FlipperKey::Back | FlipperKey::Escape)
+                && screen.get_idle_mascot()
+            {
+                let now = started.elapsed();
+                if talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000) {
+                    screen.set_idle_talk(false);
+                    screen.set_idle_mouth(false);
+                    window.request_redraw();
+                    continue;
+                }
+            }
+
             // The idle screen's interface cards, which can outnumber the room for
             // them: a machine with several ports, a gadget and a VPN has more than
             // fits, so the keys move the window. How many fit comes from the screen,
-            // which is where the geometry lives.
+            // which is where the geometry lives. Only the classic screen has them.
             if screen.get_screen() == Screen::Idle
+                && screen.get_idle_classic()
                 && matches!(event.key, FlipperKey::Up | FlipperKey::Down)
             {
                 let lines = flipper_ui::status::idle_lines(&idle.links);
@@ -6925,6 +8125,48 @@ fn panel(
                 continue;
             }
 
+            // The 5G Modem app's main page: a cursor over its four items, Ok to open
+            // or throw the one it is on, and its own soft keys. Its pages are rows on
+            // the detail screen and take the keys below like any other.
+            if let Some(detail::Live::Modem(m)) = live.as_mut().filter(|l| l.modem_main().is_some())
+            {
+                let count = m.items().len();
+                let buttons = m.buttons();
+                match event.key {
+                    FlipperKey::Down if count > 0 => {
+                        m.selected = (m.selected + 1) % count;
+                        detail_dirty = true;
+                    }
+                    FlipperKey::Up if count > 0 => {
+                        m.selected = (m.selected + count - 1) % count;
+                        detail_dirty = true;
+                    }
+                    FlipperKey::Ok if count > 0 => {
+                        press.row(FlipperKey::Ok, Instant::now() + flash)
+                    }
+                    FlipperKey::Escape | FlipperKey::Back => {
+                        press.soft(FlipperKey::Escape, 0, Instant::now() + flash)
+                    }
+                    FlipperKey::View if !buttons[1].is_empty() => {
+                        press.soft(FlipperKey::View, 1, Instant::now() + flash)
+                    }
+                    FlipperKey::Edit if !buttons[3].is_empty() => {
+                        press.soft(FlipperKey::Edit, 3, Instant::now() + flash)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Five PTT taps on Reinstall add the build server's dev builds.
+            if let Some(detail::Live::Update(u)) = live.as_mut().filter(|_| !detail_qr) {
+                if event.key != FlipperKey::Ptt {
+                    u.reset_taps();
+                } else if event.down && applying == detail::Applying::No && u.ptt(Instant::now()) {
+                    eprintln!("action         reinstall unlocked for build server builds");
+                    detail_dirty = true;
+                }
+            }
             if let Some(open) = live.as_ref() {
                 // The code covers the page, so only the key that closes it does
                 // anything while it is up.
@@ -6952,6 +8194,12 @@ fn panel(
                     FlipperKey::Up => {
                         detail_offset = (detail_offset - 1).max(0);
                         detail_dirty = true;
+                    }
+                    // A page's action row, while it is on screen: the SIM switch.
+                    FlipperKey::Ok
+                        if open.selected_row() >= 0 && detail_offset <= open.selected_row() =>
+                    {
+                        press.row(FlipperKey::Ok, Instant::now() + flash);
                     }
                     FlipperKey::Run | FlipperKey::Ok
                         if !open.buttons(&applying, detail_offset)[4].is_empty() =>
@@ -6989,8 +8237,7 @@ fn panel(
             }
 
             // The app manager: two tabs on the soft keys, a list to walk, and the
-            // D-pad's Back to leave. The esc key is Install here rather than Back,
-            // which makes this the one screen where the two differ.
+            // D-pad's Back to leave.
             if screen.get_screen() == Screen::Manager {
                 // A notice is a row but not a choice, so the Install tab counts only
                 // what is actually on offer.
@@ -7009,12 +8256,6 @@ fn panel(
                     }
                     FlipperKey::Up if count > 0 => {
                         mgr_selected = (mgr_selected - 1).rem_euclid(count);
-                    }
-                    // Close leaves and takes the card with it, which is what makes
-                    // it different from Back: backing out of the manager is not
-                    // closing it, any more than backing out of an app stops the app.
-                    FlipperKey::Escape => {
-                        press.soft(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
                     // A tab acts at once and flashes its own key: nothing is being
                     // opened, so there is no flash to wait out. Only from View:
@@ -7099,7 +8340,7 @@ fn panel(
                         press.soft(FlipperKey::Escape, 0, Instant::now() + flash);
                     }
                     // Starting the app is the info page's business now: the list
-                    // screen's five slots are spoken for by Close and the two tabs.
+                    // screen's slots are spoken for by the two tabs.
                     FlipperKey::Edit => {
                         press.soft(FlipperKey::Edit, 3, Instant::now() + flash);
                     }
@@ -7272,9 +8513,13 @@ fn panel(
             let Some(row) = visible.get(selected as usize).copied() else {
                 continue;
             };
-            let is_toggle = matches!(row.act, demo::Act::Airplane);
+            let is_toggle = matches!(row.act, demo::Act::Airplane | demo::Act::DebugMode);
             let led = match row.act {
                 demo::Act::Led(group) => Some(group),
+                _ => None,
+            };
+            let anim = match row.act {
+                demo::Act::Anim(p) => Some(p),
                 _ => None,
             };
 
@@ -7309,7 +8554,7 @@ fn panel(
                 // The chevron flashes rather than the whole row: nothing is being
                 // opened, so the selector must not fill.
                 (true, FlipperKey::Left) | (true, FlipperKey::Right) if is_toggle => {
-                    net.set_airplane(!net_now.airplane);
+                    toggle!(row);
                     arrow = Some((
                         if event.key == FlipperKey::Left { 1 } else { 2 },
                         Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
@@ -7334,11 +8579,23 @@ fn panel(
                     }
                 }
                 (true, FlipperKey::Ok) | (true, FlipperKey::Run) if led.is_some() => {}
+                (true, FlipperKey::Left) | (true, FlipperKey::Right) if anim.is_some() => {
+                    let up = event.key == FlipperKey::Right;
+                    if flipper_ui::net_leds::step(anim.unwrap(), up) {
+                        arrow = Some((
+                            if up { 2 } else { 1 },
+                            Instant::now() + Duration::from_millis(timing::CHEVRON_FLASH_MS as u64),
+                        ));
+                        demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                    }
+                }
+                (true, FlipperKey::Ok) if anim.is_some() => {}
+                (true, FlipperKey::Run) if anim.is_some() => {
+                    press.soft(FlipperKey::Run, 4, Instant::now() + flash)
+                }
                 // A toggle flips on ok too, with no press flash and no scene
                 // change, matching the onToggle branch in submenu.js.
-                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => {
-                    net.set_airplane(!net_now.airplane);
-                }
+                (true, FlipperKey::Ok) | (true, FlipperKey::Run) if is_toggle => toggle!(row),
                 (true, FlipperKey::Ok) | (true, FlipperKey::Run) => {
                     // The 30ms flash comes first and the row acts when it ends,
                     // so the inverted row is always drawn at least once.
@@ -7356,8 +8613,7 @@ fn panel(
 
         if let Some((pressed_key, pressed_slot)) = press.expired(Instant::now()) {
             let slot = pressed_slot;
-            // The flash has been seen; now do what the button says. Idle's slot 1
-            // is "Menu", which is where desktop.js puts it.
+            // The flash has been seen; now do what the button says.
             {
                 let key = pressed_key;
                 // A dialog's own buttons, resolved before anything else since it
@@ -7377,8 +8633,16 @@ fn panel(
                         if let Some(pick) = port.pick(choice.selected) {
                             eprintln!("usb power      {pick:?}");
                             let (tx, rx) = std::sync::mpsc::channel();
+                            let charging = charging.handle();
                             std::thread::spawn(move || {
-                                let _ = tx.send(flipper_ui::usb_pd::apply(&port, &pick));
+                                // Past two PD requests, each of which may take 10s.
+                                let applied = if charging.pause(Duration::from_secs(25)) {
+                                    flipper_ui::usb_pd::apply(&port, &pick)
+                                } else {
+                                    Err("the charging policy did not hand the port back".into())
+                                };
+                                charging.resume();
+                                let _ = tx.send(applied);
                             });
                             usb_applying = Some(rx);
                         }
@@ -7403,7 +8667,7 @@ fn panel(
                                         recents.close(&entry.name);
                                     }
                                 }
-                                screen.set_screen(Screen::Apps);
+                                screen.set_screen(launched_from);
                             }
                         }
                     } else if d.act == DialogAct::ForceUpdate {
@@ -7412,6 +8676,34 @@ fn panel(
                         {
                             if p.start_update() {
                                 eprintln!("action         forced profile update starting");
+                                detail_dirty = true;
+                            }
+                        }
+                    } else if d.act == DialogAct::SimSwitch {
+                        // The selector first, then the restart that makes the modem
+                        // read the card: it does not notice the swap by itself. The
+                        // main page then says "Restarting modem" until it is back.
+                        if let Some(detail::Live::Modem(m)) =
+                            live.as_mut().filter(|_| slot == Some(4))
+                        {
+                            if let Some(card) = m.card() {
+                                let switched = flipper_ui::simsel::set(card.other());
+                                m.forget_card();
+                                match switched {
+                                    Ok(()) => {
+                                        eprintln!("modem          sim {}", card.other().name());
+                                        m.switched();
+                                        if let Some(dev) = m.physdev() {
+                                            flipper_ui::mm::reset(&dev);
+                                        }
+                                        m.page = flipper_ui::modem::Page::Main;
+                                        let trail =
+                                            demo::crumb(&stack, demo::Detail::Modem.title());
+                                        screen.set_breadcrumb(trail.as_str().into());
+                                        screen.set_screen(Screen::Modem);
+                                    }
+                                    Err(e) => eprintln!("modem          sim switch: {e}"),
+                                }
                                 detail_dirty = true;
                             }
                         }
@@ -7426,13 +8718,12 @@ fn panel(
                         }
                     } else if slot == Some(4) && d.act == DialogAct::ClearAirplane {
                         net.set_airplane(false);
+                        flipper_ui::mm::reset_all_after(flipper_ui::mm::RADIO_SETTLE);
                         // menu.js proceeds to the action the dialog interrupted.
-                        dialog = Some(Dialog {
-                            lines: vec!["menu.network.modem".into(), "text.not_ported".into()],
-                            left: "action.back",
-                            right: "",
-                            act: DialogAct::None,
-                        });
+                        open_detail!(demo::Detail::Modem);
+                        if let Some(detail::Live::Modem(m)) = live.as_ref() {
+                            m.switched();
+                        }
                     } else if let DialogAct::Install(idx) = d.act {
                         // Confirmed, or backed out of. The queue is the runtime first
                         // and the app second, so a script is never on the device
@@ -7514,7 +8805,7 @@ fn panel(
                                         app.name.clone(),
                                         "is running: close it first".into(),
                                     ],
-                                    left: "action.back",
+                                    left: "Back",
                                     right: "",
                                     act: DialogAct::None,
                                 });
@@ -7560,7 +8851,7 @@ fn panel(
                                         ));
                                         dialog = Some(Dialog {
                                             lines,
-                                            left: "action.back",
+                                            left: "Back",
                                             right: "",
                                             act: DialogAct::None,
                                         });
@@ -7573,7 +8864,7 @@ fn panel(
                                         lines.extend(dialog_wrap(&words));
                                         dialog = Some(Dialog {
                                             lines,
-                                            left: "action.back",
+                                            left: "Back",
                                             right: "",
                                             act: DialogAct::None,
                                         });
@@ -7675,9 +8966,23 @@ fn panel(
                                 // A toggle flips on ok as well as on left and right,
                                 // matching the onToggle branch there.
                                 Some(wifi::DetailAct::AutoJoin) => d.set_autoconnect(),
-                                // A card is reachable and pressing it flashes; the
-                                // address editor behind it is not written yet, there
-                                // or here.
+                                // The address editor behind a card is not written
+                                // yet, there or here.
+                                Some(wifi::DetailAct::Card) => {
+                                    let ipv6 = view.rows[..d.selected as usize]
+                                        .iter()
+                                        .any(|r| r.act == wifi::DetailAct::Card);
+                                    dialog = Some(Dialog {
+                                        lines: vec![
+                                            if ipv6 { "IPv6" } else { "IPv4" }.into(),
+                                            "Not implemented".into(),
+                                        ],
+                                        left: "",
+                                        right: "",
+                                        // The Wi-Fi row's icon.
+                                        act: DialogAct::Notice(12),
+                                    });
+                                }
                                 _ => {}
                             }
                             wifi_dirty = true;
@@ -7686,6 +8991,75 @@ fn panel(
                     }
                     if let Some(modal) = next {
                         wifi_modal = modal;
+                    }
+                } else if screen.get_screen() == Screen::Modem {
+                    use flipper_ui::modem::{Page, What};
+                    let (what, config, open) = match live.as_ref() {
+                        Some(detail::Live::Modem(m)) => {
+                            let items = m.items();
+                            (items.get(m.selected).copied(), !items.is_empty(), true)
+                        }
+                        _ => (None, false, false),
+                    };
+                    let next = match (key, what) {
+                        (FlipperKey::Escape, _) => None,
+                        (FlipperKey::Ok | FlipperKey::View, Some(What::Sim)) => Some(Page::Sim),
+                        (FlipperKey::View, Some(What::Radio)) => Some(Page::Device),
+                        (FlipperKey::Ok, Some(What::Signal)) => Some(Page::Signal),
+                        (FlipperKey::Ok, Some(What::Network)) => Some(Page::Network),
+                        // Only with a modem on screen, as buttons() shows it.
+                        (FlipperKey::Edit, _) if config => Some(Page::Config),
+                        // The radio switch: the M.2 slot's rfkill line, where there is
+                        // one. The screen follows from sysfs on the redraw.
+                        (FlipperKey::Ok, Some(What::Radio)) => {
+                            if let Some(detail::Live::Modem(m)) = live.as_ref() {
+                                if m.has_switch() {
+                                    let block = !flipper_ui::mm::m2_blocked();
+                                    match flipper_ui::mm::set_m2_blocked(block) {
+                                        Ok(()) => {
+                                            eprintln!(
+                                                "modem          radio {}",
+                                                if block { "off" } else { "on" }
+                                            );
+                                            // Back on, it searches for a network afresh.
+                                            if let Some(dev) =
+                                                (!block).then(|| m.physdev()).flatten()
+                                            {
+                                                m.switched();
+                                                flipper_ui::mm::reset_after(
+                                                    &dev,
+                                                    flipper_ui::mm::RADIO_SETTLE,
+                                                );
+                                            }
+                                        }
+                                        Err(e) => eprintln!("modem          radio switch: {e}"),
+                                    }
+                                    detail_dirty = true;
+                                }
+                            }
+                            Some(Page::Main)
+                        }
+                        _ => Some(Page::Main),
+                    };
+                    match next {
+                        None => {
+                            live = None;
+                            menu_again!();
+                        }
+                        Some(Page::Main) => {}
+                        Some(page) if open => {
+                            if let Some(detail::Live::Modem(m)) = live.as_mut() {
+                                m.page = page;
+                            }
+                            detail_offset = 0;
+                            let trail =
+                                demo::crumb(&stack, &format!("5G Modem > {}", page.title()));
+                            screen.set_breadcrumb(trail.as_str().into());
+                            screen.set_screen(Screen::Detail);
+                            detail_dirty = true;
+                            eprintln!("modem          page {}", page.title());
+                        }
+                        Some(_) => {}
                     }
                 } else if matches!(screen.get_screen(), Screen::Detail | Screen::Ethernet) {
                     match key {
@@ -7697,6 +9071,40 @@ fn panel(
                         // watch stops its poller.
                         FlipperKey::Escape if detail_qr => {
                             detail_qr = false;
+                            detail_dirty = true;
+                        }
+                        // The switch, the 5G Modem app's SIM page's first line: asks
+                        // first, since the modem restarts and is gone for about a minute.
+                        FlipperKey::Ok
+                            if matches!(&live, Some(detail::Live::Modem(m))
+                                if m.page == flipper_ui::modem::Page::Sim && !m.switching()) =>
+                        {
+                            if let Some(card) = match &live {
+                                Some(detail::Live::Modem(m)) => m.card(),
+                                _ => None,
+                            } {
+                                dialog = Some(Dialog {
+                                    lines: vec![
+                                        format!("Switch to {}?", card.other().name()),
+                                        "The modem restarts".into(),
+                                    ],
+                                    left: "Cancel",
+                                    right: "Switch",
+                                    act: DialogAct::SimSwitch,
+                                });
+                            }
+                        }
+                        // A page of the 5G Modem app goes back to its main page.
+                        FlipperKey::Escape
+                            if matches!(&live, Some(detail::Live::Modem(m))
+                                if m.page != flipper_ui::modem::Page::Main) =>
+                        {
+                            if let Some(detail::Live::Modem(m)) = live.as_mut() {
+                                m.page = flipper_ui::modem::Page::Main;
+                            }
+                            let trail = demo::crumb(&stack, demo::Detail::Modem.title());
+                            screen.set_breadcrumb(trail.as_str().into());
+                            screen.set_screen(Screen::Modem);
                             detail_dirty = true;
                         }
                         FlipperKey::Escape if parked.is_some() => {
@@ -7785,7 +9193,7 @@ fn panel(
                                                 "Package and system changes are dropped".into()
                                             }))
                                             .collect(),
-                                            left: "action.back",
+                                            left: "Back",
                                             right: "Update",
                                             act: DialogAct::ForceUpdate,
                                         });
@@ -7811,7 +9219,7 @@ fn panel(
                                         format!("Go back to build {kept}?"),
                                         "The current profile version will be deleted".into(),
                                     ],
-                                    left: "action.back",
+                                    left: "Back",
                                     right: "Rollback",
                                     act: DialogAct::Rollback,
                                 });
@@ -7891,12 +9299,12 @@ fn panel(
                                 lines.clone(),
                                 Instant::now() + Duration::from_millis(timing::NOTICE_MS as u64),
                             ));
-                            Dialog { lines, left: "action.back", right: "", act: DialogAct::None }
+                            Dialog { lines, left: "Back", right: "", act: DialogAct::None }
                         } else {
                             match needs(offer, &apps, offers) {
                                 Needs::Nothing => Dialog {
                                     lines: vec![offer.name.clone(), human_size(offer.size)],
-                                    left: "action.back",
+                                    left: "Back",
                                     right: "Install",
                                     act: DialogAct::Install(mgr_selected as usize),
                                 },
@@ -7906,7 +9314,7 @@ fn panel(
                                         format!("needs {}", runtime.name),
                                         human_size(offer.size + runtime.size),
                                     ],
-                                    left: "action.back",
+                                    left: "Back",
                                     right: "Install",
                                     act: DialogAct::Install(mgr_selected as usize),
                                 },
@@ -7916,7 +9324,7 @@ fn panel(
                                         format!("needs the {runtime} runtime"),
                                         "which is not on offer".into(),
                                     ],
-                                    left: "action.back",
+                                    left: "Back",
                                     right: "",
                                     act: DialogAct::None,
                                 },
@@ -7933,20 +9341,12 @@ fn panel(
                         screen.set_detail_offset(0);
                         screen.set_detail_at_start(false);
                         screen.set_detail_at_end(false);
-                        let remove = if app.shipped() { "" } else { "action.uninstall" };
-                        screen.set_detail_buttons(demo::labels(&["action.back", "", "", "action.run", remove]));
+                        let remove = if app.shipped() { "" } else { "Uninstall" };
+                        screen.set_detail_buttons(demo::labels(&["", "", "", "Run", remove]));
                         screen.set_breadcrumb(manager_info_trail(app).as_str().into());
                         screen.set_screen(Screen::ManagerInfo);
                         eprintln!("screen         app manager: {}", app.name);
                     }
-                } else if key == FlipperKey::Escape && screen.get_screen() == Screen::Manager {
-                    // Close, which is the one that takes the card with it. Back
-                    // leaves the manager where it was, the way backing out of an app
-                    // leaves the app running.
-                    recents.close(MANAGER_TITLE);
-                    mgr_info = None;
-                    menu_again!();
-                    eprintln!("screen         menu (app manager closed)");
                 } else if key == FlipperKey::Edit && screen.get_screen() == Screen::ManagerInfo {
                     if let Some(at) = mgr_info {
                         let _ = begin_app!(at as i32);
@@ -7970,14 +9370,24 @@ fn panel(
                     {
                         dialog = Some(Dialog {
                             lines: vec![app.name.clone(), "will be removed".into()],
-                            left: "action.back",
-                            right: "action.uninstall",
+                            left: "Back",
+                            right: "Uninstall",
                             act: DialogAct::Uninstall(at),
                         });
                     }
-                } else if key == FlipperKey::View && screen.get_screen() == Screen::Idle {
+                } else if key == FlipperKey::Ok && screen.get_screen() == Screen::Idle {
                     screen.set_screen(Screen::Menu);
                     eprintln!("screen         menu");
+                } else if key == FlipperKey::Run
+                    && slot == Some(4)
+                    && screen.get_screen() == Screen::Menu
+                {
+                    let visible = demo::rows(stack.last().unwrap().0);
+                    if let Some(demo::Act::Anim(p)) = visible.get(selected as usize).map(|r| &r.act)
+                    {
+                        eprintln!("action         led preview {}", p.label());
+                        flipper_ui::net_leds::preview(*p);
+                    }
                 } else if key == FlipperKey::Ok && screen.get_screen() == Screen::Menu {
                     let visible = demo::rows(stack.last().unwrap().0);
                     let Some(row) = visible.get(selected as usize).copied() else {
@@ -8057,32 +9467,21 @@ fn panel(
                             press.cancel();
                             eprintln!("screen         apps");
                         }
-                        demo::Act::Detail(which) => {
-                            live = Some(detail::Live::open(*which));
-                            parked = None;
-                            detail_offset = 0;
-                            detail_qr = false;
-                            // Build the rows now rather than waiting for the
-                            // poller: its first fetch can equal the value the
-                            // watch started with, in which case it never reports
-                            // dirty and the previous screen's rows would stay.
-                            detail_dirty = true;
-                            applying = detail::Applying::No;
-                            apply_rx = None;
-                            // Push the crumb so the trail reads
-                            // "> Settings > Battery info", which is what the
-                            // prototype's stack-derived breadcrumb gives.
-                            stack.last_mut().unwrap().1 = selected;
-                            stack.last_mut().unwrap().2 = scroll;
-                            let trail = demo::crumb(&stack, which.title());
-                            screen.set_breadcrumb(trail.as_str().into());
-                            screen.set_screen(if *which == demo::Detail::Ethernet {
-                                Screen::Ethernet
-                            } else {
-                                Screen::Detail
+                        // The prototype blocks this row while airplane mode is on
+                        // and offers to turn it off, rather than opening a modem
+                        // whose radio is off.
+                        demo::Act::Detail(demo::Detail::Modem) if net_now.airplane => {
+                            dialog = Some(Dialog {
+                                lines: vec![
+                                    "To use 5G Modem you need".into(),
+                                    "to turn off Airplane Mode".into(),
+                                ],
+                                left: "Cancel",
+                                right: "Turn Off",
+                                act: DialogAct::ClearAirplane,
                             });
-                            eprintln!("detail         {}", which.title());
                         }
+                        demo::Act::Detail(which) => open_detail!(*which),
                         // The Wi-Fi page, with its two pollers. They start here and
                         // stop when the page is left, which is what wifi.js's
                         // enter() and exit() do: a scan list and the saved profiles
@@ -8096,7 +9495,7 @@ fn panel(
                             wifi_dirty = true;
                             stack.last_mut().unwrap().1 = selected;
                             stack.last_mut().unwrap().2 = scroll;
-                            let trail = demo::crumb(&stack, "menu.network.wifi");
+                            let trail = demo::crumb(&stack, "Wi-Fi");
                             screen.set_breadcrumb(trail.as_str().into());
                             screen.set_screen(Screen::Wifi);
                             // `pressed` is shared, so a flash still running here
@@ -8139,51 +9538,31 @@ fn panel(
                             eprintln!("action         flipctl2");
                             flipper_ui::old_flipctl_loader::start();
                         }
-                        // The prototype blocks this row while airplane mode is on
-                        // and offers to turn it off, rather than failing silently.
-                        demo::Act::Unported if row.label == "menu.network.modem" && net_now.airplane => {
-                            dialog = Some(Dialog {
-                                lines: vec![
-                                    "To use 5G Modem you need".into(),
-                                    "to turn off Airplane mode".into(),
-                                ],
-                                left: "Cancel",
-                                right: "Turn off",
-                                act: DialogAct::ClearAirplane,
-                            });
-                        }
                         // Say so rather than doing nothing: a row that swallows
-                        // the key looks like a bug, and the prototype does have a
-                        // scene here.
-                        demo::Act::Unported => {
+                        // the key looks like a bug.
+                        demo::Act::Unported | demo::Act::Profile => {
                             dialog = Some(Dialog {
-                                lines: vec![row.label.into(), "text.not_ported".into()],
-                                left: "action.back",
+                                lines: vec![demo::label(row).into(), "Not implemented".into()],
+                                left: "",
                                 right: "",
-                                act: DialogAct::None,
+                                act: DialogAct::Notice(row.icon),
                             });
-                        }
-                        demo::Act::Language => {
-                            let locales = flipper_ui::strings::locales();
-                            let at = locales
-                                .iter()
-                                .position(|l| l.id == flipper_ui::strings::locale().id)
-                                .unwrap_or(0);
-                            let next = &locales[(at + 1) % locales.len()];
-                            flipper_ui::strings::set_locale(next.id);
-                            save_language(next.id);
-                            // Every label on this screen was built in the language it
-                            // was applied in, so applying it again is what makes the
-                            // switch visible without leaving and coming back.
-                            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
                         }
                         demo::Act::UsbPower => {
                             if let Some(port) = flipper_ui::usb_pd::Port::read() {
                                 ask_usb_power!(port);
                             }
                         }
-                        // No factory in the prototype either.
-                        demo::Act::Nothing | demo::Act::Airplane | demo::Act::Led(_) | demo::Act::Language => {}
+                        // Changed in place by the key itself, with no flash to wait out.
+                        demo::Act::Airplane
+                        | demo::Act::DebugMode
+                        | demo::Act::Led(_)
+                        | demo::Act::Anim(_) => {}
+                        demo::Act::AnimReset => {
+                            flipper_ui::net_leds::reset();
+                            eprintln!("action         led animation defaults");
+                            demo::apply_menu(&screen, stack.last().unwrap().0, &net_now);
+                        }
                     }
                 }
             }
@@ -8350,9 +9729,8 @@ fn panel(
                 sw.placed().into_iter().map(|p| card_of(&p, &mut card_images)).collect();
             screen.set_switch_cards(slint::ModelRc::new(slint::VecModel::from(cards)));
             screen.set_switch_can_kill(sw.can_kill());
-            screen.set_switch_kill(flipper_ui::strings::t("action.kill").into());
             screen.set_switch_pressed_slot(press.soft_slot());
-            screen.set_switch_empty(flipper_ui::strings::t("switcher.empty").into());
+            screen.set_switch_empty("No running apps".into());
         }
 
         // The pad, which only the text-input screen has anything to do with. Read
@@ -8472,11 +9850,11 @@ fn panel(
             // word: Install again, not something called Retry.
             let again = matches!(&deps, Some(Deps::Done(_, Err(_)))) && deps_missing.is_some();
             screen.set_app_buttons(demo::labels(&if done {
-                ["action.back", "", "", "", "action.run"]
+                ["", "", "", "", "Run"]
             } else if again {
-                ["action.back", "", "", "", "Install"]
+                ["", "", "", "", "Install"]
             } else {
-                ["action.back", "", "", "", ""]
+                ["", "", "", "", ""]
             }));
             screen.set_screen(Screen::AppLog);
         }
@@ -8502,6 +9880,11 @@ fn panel(
                 screen.set_eth_detail_offset(eth_scroll);
                 screen.set_eth_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
             }
+        } else if let Some(m) = live.as_ref().and_then(detail::Live::modem_main) {
+            if m.take_dirty() || detail_dirty {
+                detail_dirty = false;
+                detail::apply_modem(&screen, m);
+            }
         } else if let Some(open) = live.as_ref() {
             if open.take_dirty() || detail_dirty {
                 detail_dirty = false;
@@ -8515,10 +9898,11 @@ fn panel(
                     slint::Image::default()
                 });
                 screen.set_detail_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+                screen.set_detail_selected(open.selected_row());
                 screen.set_detail_asides(open.asides());
                 screen.set_detail_offset(detail_offset);
                 screen.set_detail_buttons(demo::labels(&if detail_qr {
-                    ["action.back", "", "", "", ""]
+                    ["", "", "", "", ""]
                 } else {
                     open.buttons(&applying, detail_offset)
                 }));
@@ -8575,7 +9959,10 @@ fn panel(
         // alone, by design -- an app draws its own screen and there is none of ours
         // for it to be. A page whose app was launched over it keeps polling.
         if live.is_some()
-            && !matches!(screen.get_screen(), Screen::Detail | Screen::Ethernet | Screen::Switcher)
+            && !matches!(
+                screen.get_screen(),
+                Screen::Detail | Screen::Ethernet | Screen::Modem | Screen::Switcher
+            )
         {
             live = None;
             eth_open = false;
@@ -8603,6 +9990,17 @@ fn panel(
             wifi_op = None;
             wifi_toast = None;
             wifi_modal = wifi::Modal::None;
+        }
+
+        // A modem came, went, or its entry says something new.
+        if std::ptr::eq(stack.last().unwrap().0, &demo::NETWORK)
+            && screen.get_screen() == Screen::Menu
+        {
+            let fresh = demo::modem_entries();
+            if fresh != modem_entries {
+                modem_entries = fresh;
+                demo::apply_menu(&screen, &demo::NETWORK, &net_now);
+            }
         }
 
         // Radio state moved, so any row whose status reads it has to be rebuilt.
@@ -8700,7 +10098,7 @@ fn panel(
                                             DIALOG_TEXT_W,
                                             DIALOG_MAX_LINES,
                                         ),
-                                        left: "action.back",
+                                        left: "Back",
                                         right: "",
                                         act: DialogAct::None,
                                     });
@@ -8840,6 +10238,12 @@ fn panel(
 
         screen.set_selected(selected);
         screen.set_scroll(scroll);
+        let want_labels =
+            demo::menu_labels(demo::rows(stack.last().unwrap().0).get(selected as usize).copied());
+        if want_labels != menu_labels_shown {
+            screen.set_menu_buttons(demo::labels(&want_labels));
+            menu_labels_shown = want_labels;
+        }
         // A dialog's press flash belongs to its own button, so the row underneath
         // must not fill at the same time.
         screen.set_pressed(press.row_pressed());
@@ -8872,22 +10276,33 @@ fn panel(
         );
         if dialog_key != last_dialog {
             last_dialog = dialog_key;
+            let notice =
+                dialog.as_ref().filter(|d| !covered && matches!(d.act, DialogAct::Notice(_)));
+            screen.set_text_page_icon(match notice.map(|d| &d.act) {
+                Some(DialogAct::Notice(i)) => *i,
+                _ => 0,
+            });
+            screen.set_text_page_title(
+                flipper_ui::strings::t(notice.map_or("", |d| d.lines[0].as_str())).into(),
+            );
+            screen.set_text_page_body(
+                flipper_ui::strings::t(
+                    notice.and_then(|d| d.lines.get(1)).map_or("", |l| l.as_str()),
+                )
+                .into(),
+            );
             screen.set_modal_lines(slint::ModelRc::new(slint::VecModel::from(
                 dialog
                     .as_ref()
-                    .filter(|_| !covered)
+                    .filter(|d| !covered && !matches!(d.act, DialogAct::Notice(_)))
                     .map(|d| {
                         d.lines
                             .iter()
-                            .map(|l| {
-                                slint::SharedString::from(flipper_ui::strings::t(l.as_str()))
-                            })
+                            .map(|l| slint::SharedString::from(flipper_ui::strings::t(l.as_str())))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default(),
             )));
-            // A dialog is text drawn over the screen, so it is translated here
-            // like everything else: the model keeps ids, the glass gets words.
             screen.set_modal_left(
                 flipper_ui::strings::t(dialog.as_ref().map_or("", |d| d.left)).into(),
             );
@@ -8916,6 +10331,10 @@ fn panel(
         } else {
             -1
         });
+        screen.set_detail_row_pressed(screen.get_screen() == Screen::Detail && press.row_pressed());
+        let on_modem = screen.get_screen() == Screen::Modem;
+        screen.set_modem_pressed_slot(if on_modem { press.soft_slot() } else { -1 });
+        screen.set_modem_pressed(on_modem && press.row_pressed());
         screen.set_idle_pressed_slot(press.soft_slot());
         screen.set_menu_pressed_slot(press.soft_slot());
         screen.set_app_pressed_slot(press.soft_slot());
@@ -8934,6 +10353,46 @@ fn panel(
             icon_tick = Instant::now();
             tick += 1;
             screen.set_tick(tick);
+        }
+        // Basic's dolphin: now and then a bubble, typed out while the mouth moves.
+        // Leaving the home screen ends whatever the dolphin was saying, greeting included.
+        if screen.get_screen() != Screen::Idle && !talk_fresh && screen.get_idle_talk() {
+            let now = started.elapsed();
+            talk.close(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            screen.set_idle_talk(false);
+            screen.set_idle_mouth(false);
+        }
+        if screen.get_idle_mascot() && screen.get_screen() == Screen::Idle {
+            let now = started.elapsed();
+            // The first arrival on the home screen after start opens with a greeting.
+            if talk_fresh {
+                talk = flipper_ui::mascot::Talk::new(now.as_millis() as u64);
+                talk_fresh = false;
+            }
+            let v = talk.tick(now.as_millis() as u64, now.as_nanos() as u64 / 1000);
+            if v.shown && v.line != screen.get_idle_joke().as_str() {
+                eprintln!("mascot         says {:?}", v.line);
+            }
+            if v.shown != screen.get_idle_talk()
+                || v.line_typed.len() + v.sub_typed.len()
+                    != (screen.get_idle_joke_typed().len() + screen.get_idle_joke_sub_typed().len())
+                || v.mouth_open != screen.get_idle_mouth()
+                || v.line != screen.get_idle_joke().as_str()
+            {
+                screen.set_idle_talk(v.shown);
+                screen.set_idle_joke(v.line.into());
+                screen.set_idle_joke_sub(v.sub.into());
+                screen.set_idle_joke_typed(v.line_typed.into());
+                screen.set_idle_joke_sub_typed(v.sub_typed.into());
+                screen.set_idle_mouth(v.mouth_open);
+            }
+        }
+        if screen.get_idle_anim() && screen.get_screen() == Screen::Idle {
+            let frame = flipper_ui::anim::LINUX_HOME_SCREEN_ANIMATION
+                .frame_at(started.elapsed().as_millis());
+            if frame != screen.get_idle_anim_frame() {
+                screen.set_idle_anim_frame(frame);
+            }
         }
         slint::platform::update_timers_and_animations();
 
@@ -9014,6 +10473,10 @@ fn panel(
                 if !app_owns_panel {
                     sink.commit(composed, damage)?;
                 }
+            }
+            #[cfg(feature = "wayland")]
+            if let Some(tap) = rec_tap.as_mut().filter(|_| !app_owns_panel) {
+                tap.frame(wl_front.as_deref(), &frame, PANEL_W, PANEL_H);
             }
             #[cfg(feature = "remote")]
             if let Some(view) = web.as_mut() {

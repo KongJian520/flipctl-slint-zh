@@ -47,6 +47,19 @@ chip_fill    = "#e5e5e5"   # MenuDropdownLine CHIP_FILL
 pick_rule    = "#999999"   # internet_radio.js dropdown item divider
 # A hosted app's title bar, under the status bar and the full width of the panel.
 app_bar      = "#d9d9d9"   # internet_radio.js title header fill
+# The Wi-Fi Scanner's list and card, from its Figma frames: secondary text and the
+# security pill, a weak signal's arcs and bars, the card's alternate rows, and the
+# grey the list fades to under the soft keys.
+scan_text    = "#696969"   # Wi-Fi Scanner subline, note, pill, card label
+scan_weak    = "#b3b3b3"   # Wi-Fi Scanner signal arc and bar beyond the level
+scan_stripe  = "#f5f5f5"   # Wi-Fi Scanner card alternate row
+scan_fade    = "#bbbbbb"   # Wi-Fi Scanner list fade under the soft keys
+# Radio Detector, from the prototype's FlipSDR: the frequency strip and the edges of
+# the band Locate measures, the fill under the spectrum line, and a bookmark pill that
+# is not the selected one.
+sdr_scale    = "#c0c0c0"   # flipsdr_demo.js COL_SCALE, COL_EDGE
+sdr_fill     = "#e0e0e0"   # flipsdr_demo.js COL_FILL
+sdr_pill_off = "#808080"   # flipsdr_demo.js COL_PILL_OFF
 chevron_flash = "#222222"   # MenuLine < > arrow tap flash
 popup_edge    = "#d0d0d0"   # drawPopupLeft shadow edge
 keycap_dim    = "#888888"   # keyboard language-switcher label
@@ -59,6 +72,12 @@ sw_bar_deep = "#6e6e6e"   # TITLE_BAR_BG_DEFAULT
 dialog_body   = "#666666"   # keyboard_test.js discard-modal body line
 field_label   = "#6d6d6d"   # desktop.js field labels: Temperature, Hostname:, IPv4:
 
+# The home screen's widget frames (Figma 7048:240517).
+widget_stroke = "#e1e1e1"
+# The home screen's booted-profile bar under the status bar, and its icon and name.
+profile_bar      = "#eeeeee"
+profile_bar_text = "#696969"
+
 # Status bar defaults. Callers may override the triple; Desktop passes
 # bg = eee / fg = black.
 bar_bg        = "#000000"
@@ -67,6 +86,9 @@ bar_fg        = "#ffffff"
 header_bg     = "#d9d9d9"   # boot_menu.js header fill
 bar_bg_light  = "#eeeeee"   # Desktop override
 bar_fg_light  = "#000000"
+
+# text_page_window header band (Figma 6321:54883).
+text_page_head = "#e4e4e4"
 
 # Modal scrim. Composited at overlay_alpha over whatever is behind it.
 overlay       = "#ffffff"
@@ -85,6 +107,27 @@ pad_left            = 4     # ui.js PAD_LEFT, status bar and simple-list text
 scrollbar_w         = 3     # ui.js SCROLLBAR_W
 
 status_bar_h        = 13    # ui.js STATUS_BAR_H
+# Home screen widgets, Figma 7048:240517: two 82x36 frames down the right side.
+widget_x            = 165
+widget_y            = 34
+widget_w            = 82
+widget_h            = 36
+widget_pitch        = 38
+widget_text_x       = 24
+# Booted-profile bar, Figma 7049:240834: 13 tall under the status bar, its right edge
+# a stair; the name ends 13 short of the bar's end.
+profile_bar_h       = 13
+profile_bar_pad_r   = 13
+profile_icon_x      = 3
+profile_icon_y      = 2
+profile_text_x      = 16
+# Minimal's home screen, Figma 7049:241198: the dolphin and its speech bubble.
+mascot_y            = 31
+bubble_x            = 140
+bubble_tail_y       = 77    # first row of the tail's diagonal, level with the mouth
+bubble_pad_x        = 8
+bubble_pad_y        = 5
+bubble_line_h       = 12
 status_pad_top      = 3     # ui.js STATUS_BAR_PAD_TOP
 
 item_h              = 12    # ui.js ITEM_H, plain simple-list row
@@ -92,6 +135,7 @@ item_h              = 12    # ui.js ITEM_H, plain simple-list row
 menu_line_h         = 20    # MenuLine.js H (14px icon + 3 + 3)
 menu_line_w         = 224   # MenuLine.js DEFAULT_W
 icon_pad            = 3     # MenuLine.js ICON_PAD
+menu_icon_w         = 14    # the menu icon's width, which the label starts past
 icon_text_gap       = 4     # MenuLine.js TEXT_GAP
 text_draw_y         = 3     # MenuLine.js TEXT_DRAW_Y, puts cap top at line y+6
 # Gap between a row's label and the short word about it that follows: the runtime a
@@ -160,6 +204,11 @@ card_name_y_alone   = 5     # centred when the card holds one line
 card_info_y         = 13
 card_right_y        = 0     # the right column sits on the name's line
 card_pad_r          = 6
+# The main menu's first row, a tall menu line (Figma 7047:240431).
+head_row_h          = 30    # its selector is 32, two taller as a row's is
+head_icon_y         = 8
+head_name_y         = 1
+head_info_y         = 17
 
 # The cards page's own rows: the title, the rule under it, and the bar a page shows
 # while its app is still working. The bar is the gauge every other screen draws, so
@@ -334,6 +383,17 @@ modal_y             = 40
 modal_w             = 224
 modal_h             = 60
 modal_line_h        = 11
+# text_page_window, Figma 6321:54883: a 152x46 frame, 3px solid shadow, 21px header.
+text_page_x         = 50
+text_page_y         = 39
+text_page_w         = 152
+text_page_h         = 46
+text_page_head_h    = 21
+text_page_shadow    = 3
+text_page_icon_x    = 5
+text_page_icon_y    = 4
+text_page_title_x   = 23
+text_page_title_y   = 5
 # A dialog that asks for one of a few options, over anything on the panel: the
 # modal's frame and width, its height grown to the list. A centred title, the
 # options on the dropdown picker's pitch with its rules and selector, and one line
@@ -363,9 +423,9 @@ boot_row_h          = 16    # boot_menu.js ROW_H
 # Gap between rows. boot_menu.js leaves 1px and draws no divider; 2px reads better
 # at this row height. Six rows still clear the soft strip: 20 + 6 * 18 = 128.
 boot_row_gap        = 2
-# The loading spinner, from the 22x20 8-frame strip spinner_22x20px. The boot menu
-# waits on list-profiles with it and the Wi-Fi page waits on a scan and on a join,
-# so the strip's own geometry is not either screen's.
+# The loading spinner, from the 22x20 8-frame strip spinner_22x20px. The Wi-Fi
+# page waits on a scan and on a join with it, and flipctl's OS Profiles on the
+# profile read.
 spin_w              = 22
 spin_h              = 20
 spin_frames         = 8
@@ -432,16 +492,9 @@ boot_text_gap       = 2
 # edit rather than a transcription: boot_menu.js passes y=3.
 boot_title_y        = 1
 boot_auto_y         = 4     # the countdown text keeps its own baseline
-# The SD card marker after a name, from the prototype's own Icons.sdcard.
-boot_sd_w           = 14
-boot_sd_h           = 14
-# The booting takeover, from boot_menu.js's own render: the spinner, then the word
-# and the profile's name under it, all centred, with the panel's margin either side
-# of a name long enough to wrap. The prototype pitches wrapped lines at 12px; Slint
-# has no line-height on Text, so a two-line name is spaced by the font instead.
-boot_booting_spin_y = 34
-boot_booting_text_y = 74
-boot_booting_name_y = 88
+# The SD card marker after a name.
+boot_sd_w           = 10
+boot_sd_h           = 8
 
 # Detail screens (Routing info, Battery info, Disk info, 5G Modem, Update). These
 # are restyled rather than transcribed: the prototype draws them white-on-black in
@@ -470,6 +523,14 @@ gauge_h             = 7
 # label's width decides a position.
 gauge_col           = 30
 gauge_label_gap     = 4
+# The 5G Modem screen's signal block: six bars on a 6px pitch, rising by two pixels
+# each from 2 to 12, sharing the row's bottom edge so the tallest is the row. A lit
+# bar is solid ink, an unlit one its 1px outline, so the six read as six whatever
+# the signal. 6 * 4 + 5 * 2 = 34px.
+modem_bar_w         = 4
+modem_bar_gap       = 2
+modem_bar_min_h     = 2
+modem_bar_step      = 2
 
 # Horizontal geometry from the Figma export `soft_button_bar`: 5 * 48 + 4 * 4 =
 # 256 exactly, so the slots tile evenly and both outer edges land flush. canvas.js
@@ -548,6 +609,8 @@ detail_visible_rows = 8
 # The same screen with no breadcrumb starts at detail_container_y (15), which
 # makes room for one more row: 15 + 9 * 12 = 123.
 detail_visible_rows_bare = 9
+# Bars in the 5G Modem screen's signal block.
+modem_bars = 6
 msgbox_max_chars  = 25   # MessageBox.js maxLineLength
 # Rows the visible-networks modal keeps room for while it is still scanning, or
 # once it knows there is nothing in range: the spinner and the placeholder both

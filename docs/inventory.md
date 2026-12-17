@@ -160,8 +160,9 @@ written, detached and optimistic like the radio toggles.
 
 **No touchpad scroll on the settings page, and no LED.** The prototype drags that
 modal with `/api/touchpad/xy` and pulses the Wi-Fi LED blue while a join runs.
-Neither source exists on this side: flipctl has no touchpad input path, and the
-LEDs are driven by the prototype's server. Keys scroll it instead.
+flipctl has no touchpad input path, so keys scroll it instead. The LEDs are
+flipctl's now (see "The network LEDs" below), but a join has no LED of its own:
+the Wi-Fi LED breathes from association until there is an address.
 
 One prototype bug is not reproduced. The connect prompt keeps its keyboard on
 screen under a wash while nmcli works; here the page comes back with the spinner
@@ -302,8 +303,8 @@ process: closing it ends the process, and the state goes with it.
 
 `js/apps/record.js` and `js/apps/voice_recorder_files.js`, transcribed into
 `apps/recorder`. The prototype asked a root server to run sox, amixer, lame, oggenc
-and `play`; an app here has neither root nor the codec (the unit is
-`DevicePolicy=closed`), and it installs nothing, so every divergence below comes
+and `play`; an app here does not run as root, never opens the codec, and installs
+nothing, so every divergence below comes
 from doing all of it in the app's own process over the sound server's socket.
 
 **Nothing is run and nothing is installed.** Capture, playback and both volumes go
@@ -358,8 +359,8 @@ fixed here, so the page has a row for where a take plays instead: the speaker,
 HDMI, DP or any other sink plugged in. It is the app's own choice, not the system
 default. The recording panel still names the folder.
 
-**Background recording needs nothing of the app.** Back never reaches it, so a take
-keeps running while the app is in the background. The prototype's status-bar dot
+**Background recording needs nothing of the app.** Back sends it to the background
+rather than closing it, so a take keeps running there. The prototype's status-bar dot
 for a background take is not ported. Close stops a running take and finishes the
 file rather than leaving it running.
 
@@ -525,12 +526,12 @@ anywhere on the device.
 
 `menuItems` has Boot Menu on the main menu, and the port added App Manager beside
 Apps. Both now sit under Settings: App Manager, then the boot menu as OS
-Profiles, then Update FlipperOS (was Update profile) and Reinstall FlipperOS (was
-Install FlipperOS). The boot menu's header reads OS Profiles when flipctl opens it;
+Profiles, then Update Flipper OS (was Update profile) and Reinstall Flipper OS (was
+Install Flipper OS). The boot menu's header reads OS Profiles when flipctl opens it;
 the standalone boot menu and its terminal read Select Profile. The manager's trail starts
 at Settings, and its switcher card puts Settings under it, so Close lands there.
 
-**Update FlipperOS updates every profile**, through `update-profile --every`. The
+**Update Flipper OS updates every profile**, through `update-profile --every`. The
 screen lists them in two groups by check-profile's word: Updated automatically
 (pristine, booted, customized) and Blocked (packages, system), which a forced update
 takes too as Changes dropped. Only a profile forced past its own changes keeps its old
@@ -618,12 +619,53 @@ from the device tree's capability sets in sysfs.
 ## LED brightness, added 2026-11-12
 
 The prototype has no LED settings. LED Brightness under Settings, after USB-C1 power
-out, opens a menu level with one row per MCU LED group: Link, Power and Wattmeter.
+out, opens a menu level with one row per MCU LED group flipctl sets: Link and Power.
+The wattmeter group is the MCU's own and has no row.
 Each shows its group setting between chevrons, and left and right step it through
 Off, 5% and then tenths to 100%. A press is written at once, off the render loop,
-through sudo, since the nodes are root's. The MCU keeps the setting in flash and its
-own menu can change it, so a row reads the MCU's value back rather than caching it.
+through sudo, since the nodes are root's, and saved in `settings.conf`; flipctl puts
+the saved value, or 50%, back on the MCU when it starts. The MCU keeps the setting in
+flash and its own menu can change it, so a row reads the MCU's value back rather than
+caching it.
 The level is hidden on a kernel without the driver's group attributes.
+
+## The network LEDs, 2026-11-26
+
+The prototype's server drives the four RGB LEDs from its own state: Wi-Fi blinks
+500/500 on the timer trigger while a join is in flight and is solid cyan once
+connected, an Ethernet LED is solid lime while nmcli says its port is connected, and
+Link is blue when the Testing scene turns it on through `/api/led/link`. The image
+meanwhile put eth0, eth1 and Wi-Fi on the netdev trigger, which only knows carrier.
+
+The port takes all four for the life of the process (`src/net_leds.rs`). eth0, eth1
+and Wi-Fi each fade out to dark with no link, fade in and breathe above a floor with
+a link and no address, and fade to solid with one, which is the ETH LED test app's
+scheme, the curves and the colours included. An address that arrives before the
+light has breathed once waits for that breath: a Wi-Fi reconnect reuses its lease
+and has one 0.4 s after the link, and every connect should look the same. Wi-Fi
+counts as a link from when NetworkManager starts connecting (`prepare`, about 3 s
+after the radio comes on and a scan finds a known network), not from the carrier,
+which comes only after association. A 169.254 address counts as none. Link
+is held dark until it has a meaning. The state comes from rtnetlink link and address
+events, and the thread ticks only while a light moves. The attributes are opened to
+the `leds` group by `70-flipctl-devices.rules`, since 50 writes a second cannot each
+go through sudo. The image's `99-network-leds.rules` and `91-wifi-led` must go, or
+the netdev trigger comes back on every interface add or rename.
+
+Debug mode adds the timings under LED Brightness: Fade In, Breathe, Floor, Solid
+and Fade Out, on the ETH LED app's steps and defaults but for a 50% floor and a 0.4 s fade out,
+saved in
+`settings.conf`, and Reset to Defaults. Play, on the right soft key of a timing row,
+runs the effect it adjusts on the three network LEDs, which go back to their ports
+15 s after the last press.
+
+The colours are chosen in the bytes the WS2812s really get. The MCU shifts each
+RGB565 channel up to eight bits, scales it by the group setting and by half, and
+truncates (`led_set_color` in flipperone-mcu-firmware), so at 20% lime has twelve
+bytes of red and 25 of green, and red's last byte goes at a level where green still
+shows. Only the shades whose hue is within 12% of the colour are used, one per byte,
+so a light can be a byte off in brightness and never in colour, and a setting too dim
+to show the colour at all leaves it dark.
 
 ## The battery, from uevents, 2026-11-13
 
@@ -643,6 +685,15 @@ times `voltage_now` of `bq257xx-charger`, read every second, but only while the 
 screen is up. The charger announces no current either, so it has to be polled; two
 reads a second, against the gauge's one for `power_avg`, and with no averaging.
 
+## The home screen, 2026-12-03
+
+Not in the prototype (Figma 7048:240517). Under the Desktop and Minimal profiles the
+idle screen shows two framed widgets on the right, CPU Temp and Power flow, in place of
+desktop.js's readouts, profile, hostname and addresses; every other profile keeps those
+(`IdleBody.classic`). Desktop also loops `assets/animations/linux_home_screen_animation`,
+a strip with a position and a timeline that `tools/anim-to-strip.py` makes, and Minimal
+shows the dolphin.
+
 ## The idle screen's addresses, revisited 2026-10-01
 
 `drawEthCard` gives each interface a two-line card, one IPv4 and one IPv6, and the
@@ -656,7 +707,8 @@ keeps the prototype's 26px pitch.
 Each detail screen was given its prototype scene's own interval. Two of those did
 not survive contact with what they cost:
 
-**5G Modem: 500ms to 2s.** `modem5g.js` polls at 2Hz and each poll is four
+**5G Modem: 500ms to 2s**, since replaced: see "The 5G Modem page, rebuilt
+2026-10-22". `modem5g.js` polls at 2Hz and each poll is four
 subprocesses, three `mmcli` and one `qmicli`. Nothing on the page moves that
 fast: the operator and the access technology change on network events, and the
 signal is whatever ModemManager last cached, refreshed on its own schedule, so
@@ -678,6 +730,50 @@ seconds behind the fan is worth less than the reads cost) and its addresses (30s
 are left polling. Those are sysfs reads and `getifaddrs` -- microseconds, no
 processes -- and keeping them warm is what makes the root screen correct the moment
 you land on it rather than up to thirty seconds later.
+
+## The 5G Modem app, rebuilt 2026-10-22 to 10-24
+
+The requirements, the plan and screenshots of every screen are on the docs site,
+`cpu-software/flipctl/5g-modem-app` (`docs/cpu-software/flipctl/5G-Modem-app.md` in
+the docs repository). This is where it parts from `modem5g.js`.
+
+- **ModemManager over D-Bus, no processes.** The prototype's page ran `mmcli`
+  three times and `qmicli` once per refresh. `qmicli` never worked on a device:
+  `qmi-proxy` accepts only root, so cell ID, TAC, PCI, EARFCN, band, RSRP, RSRQ and
+  SINR were always empty. `mm.rs` holds one system-bus connection (zbus), reads every
+  modem with `GetManagedObjects` and reads again when ModemManager signals a change.
+  The status bar's own `mmcli` thread, every 5 s, went with it.
+- **One `5G Modem` entry per modem**, with the port name (`M.2`, `USB-A`, `USB-C2`,
+  `USB-C1`) only when there is more than one. Named from the USB port in sysfs, not
+  from ModemManager's index, which changes on every reset and SIM switch. The entry's
+  right side says the modem's state instead of the prototype's airplane-mode text.
+  A modem registered on a network that nothing brings data up on says `Connected, no
+  data`, not the spec's `Connecting...`, which never ended there.
+- **The app is new, not a port.** A main screen of four selectable items on a screen
+  of its own (`ui/modem.slint`, laid out by `modem::main_view`): the radio switch,
+  the SIM, the operator and signal block (six bars and a percentage from RSRP, about
+  8 dB a bar), and the data connection. Pages on the detail screen: device info,
+  SIM, verbose signal info with per-antenna measurements, data connection, and a
+  Config placeholder.
+- **Writes**: the radio switch is the M.2 slot's rfkill line, its `soft` file in
+  sysfs written as root; the SIM switch is the board's `sim_sel` GPIO (`simsel.rs`,
+  the kernel's GPIO character device, through `sudo flipctl sim-sel`, since the image
+  leaves the SoC's GPIO chips to root) followed by ModemManager's `Reset()`.
+- **Root for what polkit guards.** `Signal.Setup`, `GetCellInfo`, `Command` and
+  `Reset` need ModemManager's Device.Control, which polkit gives root and an active
+  session. flipctl has no session, and its user must not be given it: every hosted
+  app runs as that user. So flipctl makes those calls as root, `sudo -n busctl`, as
+  it does every privileged thing, and the radio switch likewise; the user gets no
+  group, D-Bus policy or polkit rule for the modem.
+- **Two new detail row kinds**: 10, a message centred on an empty screen, and 11, an
+  action row the cursor sits on (the SIM page's switch), with `selected` and
+  `row_pressed` on `DetailBody`.
+- **`Signal.Setup` stays at 10 s** while nothing is open and 2 s while the app is,
+  so the status bar's bars and the app's agree. `GetCellInfo` is asked every 5 s
+  while the app is open. The
+  per-antenna readings are Quectel AT commands through ModemManager's `Command()`,
+  every 2 s while the Signal page is open, and need ModemManager in debug mode
+  (`systemd/modemmanager-debug.conf`).
 
 ## Soft-button strip, approved 2026-08-19
 
@@ -714,6 +810,29 @@ export is 17 rows, the device is 14, and **14 is the decision**. The reference
 test therefore compares rows 0..3 exactly and then the border-column set, both of
 which are height independent; replace the reference with a 14-row export to
 compare the whole strip again.
+
+## Back is one step back and Esc goes home, 2026-11-24
+
+From the design's Back and Esc flow: Back goes back one step, through flipctl's
+menus to the home screen and through an app's own steps to its first. On that first
+step it sends the app to the background, never closing it, and flipctl shows the
+screen the app was opened from. Only the app switcher kills an app.
+
+flipctl used to keep Back and background the app from any step. Now it goes to the
+app, which goes back a step itself and asks for the background with `POST /leave`
+when it has none left; the framework and both runtimes do that for a Back the app
+leaves. A program that cannot ask (Doom, the mpv apps) says `back_leaves = true` in
+its manifest and keeps the old behaviour.
+
+Esc, the first soft key, goes straight to the home screen from any of flipctl's own
+screens, at any depth, dropping what Back would drop on the way out of each. It no
+longer steps back, so the slot is unlabelled on those screens rather than saying
+Back, and the App Manager's Close (which also took its card) is gone with it. A
+dialog and the keyboard keep their own first button, and nothing still running is
+left: a profile update, a dependency check, a boot menu action or a boot. In an app
+Esc is an ordinary soft key and does what the app labels it: an app whose first
+button says Close is closed by it, and one that leaves Esc unlabelled and unused goes
+to the background with flipctl showing its home screen (`POST /home`).
 
 ## The keyboard's touchpad, ported 2026-09-07
 
@@ -842,7 +961,9 @@ Turning WEXT on is a one-line addition to `minconfig-mainline` and would make th
 sysfs path work again for everything, including a hosted app's own bar. `status`
 tries the file first and falls back, so that change needs nothing unpicked here.
 
-**The status bar's 5G block is drawn from numbers nobody fills in.** Latent, not
+**The status bar's 5G block is drawn from numbers nobody fills in.** Resolved
+2026-10-22: the badge reads the same ModemManager watcher as the 5G Modem page (see
+"The 5G Modem page, rebuilt 2026-10-22"). Kept for the record: latent, not
 live: `read_status` hardcodes `access_tech: "--"` and `modem_quality: 0` while
 `modem_available` comes from a real check for a `wwan`/`wwp`/`ppp` interface. No
 board here has one, so the block is hidden and it has never shown. On a unit that
@@ -866,3 +987,34 @@ retransmits all 37152 bytes per commit, and the only advertised format is
 `XRGB8888`, so userspace expands greyscale to 32bpp and the kernel converts it
 straight back. Together these account for most of the ~4 ms of non-SPI commit
 time.
+
+## Debug Mode hides Testing, 2026-11-24
+
+Settings has a Debug Mode toggle, off by default, and the main menu shows Testing
+only while it is on. The prototype has neither. The value is saved as
+`debug_mode = true` in `~/.config/flipctl/settings.conf`, so it survives a reboot.
+
+Reinstall Flipper OS under Settings is hidden the same way, from 2026-11-26: it boots
+the installer, which is not a row to come across by accident.
+
+## The boot menu has no spinner and no takeover, 2026-11-27
+
+boot_menu.js draws a spinner while it lists the profiles and gives the whole panel
+to a "Booting" screen once a boot starts. The port does neither, in the standalone
+menu and in flipctl's OS Profiles alike. While the list is read the body stays
+empty under the header, so the first frame on the panel is the menu itself. Once
+a boot starts the standalone menu commits nothing more, so the list stays on glass
+until the next kernel draws, and the pl330 transfer the takeover used to make while
+kexec loads is gone with it. The terminal keeps its own "Reading profiles" spinner
+and prints "Booting <name>" as before.
+
+From 2026-12-03 flipctl's OS Profiles has the load spinner back, where the panel is
+already up and an empty body reads as nothing happening. The standalone menu still
+has none, and neither has the takeover.
+
+## Menu row width, 2026-12-03
+
+menu.js lays rows in a 224px container, so a row's status ended at x223 while the
+selector and the dividers run to x251/x247. The Figma menus (e.g. 6553:228905) end
+the value 5px inside the selector, at x247. A row is now the selector's width (247,
+or 244 beside the scrollbar); `list_container_w` is no longer read.

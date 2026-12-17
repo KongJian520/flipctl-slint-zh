@@ -8,18 +8,13 @@
 #
 # The build tree is where the build happens and nothing else: what runs is the
 # installed /usr/bin/flipctl, restarted through flipctl.service, the same one the
-# image boots. Apps are AppImages in ~/Apps on the device, built by
-# tools/appimage/build.sh and pushed with --apps; a deploy without it leaves them alone.
+# image boots. Apps are AppImages in ~/Apps on the device, built and pushed from
+# flipperdevices/flipctl-apps; a deploy here leaves them alone.
 #
 # Usage:
 #   ./build_deploy.sh                 headless, leaving the panel to its owner
 #   ./build_deploy.sh --panel         drive the real panel and its buttons
 #   ./build_deploy.sh --cross         build here for aarch64 in docker, not on the device
-#   ./build_deploy.sh --apps          also push target/appimage/*.AppImage to ~/Apps
-#                                     (on its own: push them and build nothing)
-#   ./build_deploy.sh --app NAME      push only NAME, as --apps would: a bundle by its
-#                                     directory under apps/, a script by its path there
-#                                     ("Network/ping.fap.py"). Repeatable
 #   ./build_deploy.sh --no-run        build only, install nothing, restart nothing
 #   ./build_deploy.sh --status        report what is running, change nothing
 #
@@ -57,37 +52,23 @@ SHARE="/usr/share/flipctl"
 DROPIN="/etc/systemd/system/flipctl.service.d/50-deploy.conf"
 # What running a bundle needs from the machine beyond the unit, each installed from
 # systemd/ here until the image ships it. Listed once so --status can ask after them.
-DEVICE_FILES="/etc/udev/rules.d/70-flipctl-devices.rules /etc/sysusers.d/flipctl.conf /etc/modules-load.d/flipctl-devices.conf"
-# flipctl's own output is not in `journalctl -u flipctl`. PAMName=login puts the
-# process in a logind session scope rather than the service's cgroup, and journald
-# files a line under the cgroup that wrote it, so the unit view holds systemd's
-# side of the story and nothing the program said. Ask by program name for that.
+DEVICE_FILES="/etc/udev/rules.d/70-flipctl-devices.rules /etc/sysusers.d/flipctl.conf /etc/modules-load.d/flipctl-devices.conf /etc/polkit-1/rules.d/50-flipctl-networkmanager.rules /etc/systemd/system/ModemManager.service.d/50-flipctl-debug.conf"
+# By program name rather than by unit: a machine still on a unit with PAMName=login
+# runs flipctl in a logind session scope, and journald files a line under the cgroup
+# that wrote it, so there the unit view holds nothing the program said.
 APP_LOG="sudo journalctl _COMM=flipctl --no-pager -o cat -n"
 
 MODE=headless
 RUN=yes
 CROSS=no
-APPS=no
-# Whether anything was asked for beyond the bundles. `--apps` on its own means the
-# bundles and nothing else: no source copy, no build, no restart. Without this a bare
-# --apps falls into the device build below, which is minutes of compiling for a file
-# copy nobody asked to compile for.
-BUILD=no
-# The apps --app named; empty pushes them all.
-ONLY=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --panel)   MODE=panel; BUILD=yes ;;
-        --headless) MODE=headless; BUILD=yes ;;
-        --cross)   CROSS=yes; BUILD=yes ;;
-        --apps)    APPS=yes ;;
-        --app)
-            [ $# -ge 2 ] || { echo "--app needs a name" >&2; exit 2; }
-            APPS=yes; ONLY+=("$2"); shift ;;
-        --app=*)   APPS=yes; ONLY+=("${1#--app=}") ;;
-        --no-run)  RUN=no; BUILD=yes ;;
+        --panel)   MODE=panel ;;
+        --headless) MODE=headless ;;
+        --cross)   CROSS=yes ;;
+        --no-run)  RUN=no ;;
         --status)  MODE=status ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -126,89 +107,6 @@ if ! run "$guard"; then
     exit 1
 fi
 
-# The bundles. Built by tools/appimage/build.sh, not here: a deploy is a binary and a
-# restart, and a bundle is a release artefact with a build of its own.
-push_apps() {
-    local here found app name
-    here=$(cd "$(dirname "$0")" && pwd)
-    found=no
-    local id folder rel
-    # What --app named and was found, to refuse a name that matched nothing.
-    local pushed=()
-    wanted() {
-        local n
-        [ ${#ONLY[@]} -eq 0 ] && return 0
-        for n in "${ONLY[@]}"; do [ "$n" = "$1" ] && return 0; done
-        return 1
-    }
-    for app in "$here"/target/appimage/*.AppImage; do
-        [ -e "$app" ] || continue
-        name=$(basename "$app")
-        id=${name%-aarch64.fap.AppImage}
-        wanted "$id" || continue
-        found=yes
-        pushed+=("$id")
-        # An app may say which folder of the Apps list it belongs in, which is how the
-        # runtimes stay out of the top level. Read from the source manifest, because
-        # the bundle carries only the keys flipctl itself reads.
-        folder=$(sed -n 's/^folder *= *"\(.*\)"/\1/p' "$here/apps/$id/app.toml" 2>/dev/null | head -1)
-        rel=$name
-        [ -n "$folder" ] && rel="$folder/$name"
-        echo "== pushing $rel to ~/Apps =="
-        run "mkdir -p \"\$HOME/Apps/$folder\" && cat > \"\$HOME/Apps/$rel.new\" && chmod 755 \"\$HOME/Apps/$rel.new\" && mv -f \"\$HOME/Apps/$rel.new\" \"\$HOME/Apps/$rel\"" \
-            < "$app"
-    done
-
-    # Script apps: every .py under apps/ that is not part of a bundle's source, sent
-    # as a tar so a folder here lands as the same folder there. flipctl groups the
-    # Apps list by those folders, so the layout is the menu.
-    local scripts
-    # Found the way flipctl finds them: the block in the head makes a file an app,
-    # whatever its extension, so a new language needs nothing here.
-    # A bundle's build tree is tens of thousands of files and never holds an app.
-    scripts=$(cd "$here/apps" && find . -name target -prune -o -type f -not -path "*/__pycache__/*" -print \
-        | while IFS= read -r f; do
-            # A bundle's own sources are not script apps, and its manifest can be any
-            # number of directories above the file: python-runtime/flipctl/*.py is
-            # the runtime's library, not something to drop in the Apps folder.
-            d=$(dirname "$f")
-            while [ "$d" != "." ] && [ ! -e "$d/app.toml" ]; do d=$(dirname "$d"); done
-            # An if, not a test-and-print: the last file found is usually an
-            # excluded one, and under set -e a false status there ends the deploy.
-            # A folder may carry an icon.png for its own row, which has no block to
-            # find it by: named rather than sniffed, so nothing else in a folder is
-            # swept along.
-            if [ "$d" = "." ] && wanted "${f#./}" && { [ "$(basename "$f")" = icon.png ] \
-                    || head -c 8192 "$f" | grep -q "/// flipctl"; }; then
-                printf '%s\n' "$f"
-            fi
-        done)
-    if [ -n "$scripts" ]; then
-        while IFS= read -r f; do pushed+=("${f#./}"); done <<< "$scripts"
-        found=yes
-        printf '%s\n' "$scripts" | sed 's|^\./|== pushing |;s|$| to ~/Apps ==|'
-        printf '%s\n' "$scripts" | tar czf - -C "$here/apps" -T - \
-            | run "mkdir -p ~/Apps && tar xzf - -C ~/Apps"
-    fi
-    local n p missing=no
-    for n in "${ONLY[@]}"; do
-        for p in "${pushed[@]}"; do [ "$p" = "$n" ] && continue 2; done
-        echo "--app $n: no such bundle in target/appimage or script under apps/" >&2
-        missing=yes
-    done
-    [ "$missing" = no ] || exit 1
-    if [ "$found" = no ]; then
-        echo "--apps: nothing under target/appimage; run tools/appimage/build.sh first" >&2
-    fi
-}
-
-# Bundles alone: push them and stop. flipctl is not rebuilt, reinstalled or
-# restarted, because none of that is needed to put a file in a folder.
-if [ "$APPS" = yes ] && [ "$BUILD" = no ]; then
-    push_apps
-    exit 0
-fi
-
 if [ "$MODE" = status ]; then
     echo "== $HOST =="
     run "systemctl is-active $UNIT.service || true"
@@ -220,7 +118,7 @@ if [ "$MODE" = status ]; then
     # What the image has to ship for bundles (systemd/README.md), and whether it does.
     run "dpkg-query -W -f='fuse3: \${db:Status-Status}\n' fuse3 2>/dev/null || echo 'fuse3: not installed'"
     run "for f in $DEVICE_FILES; do [ -e \"\$f\" ] && echo \"\$f: present\" || echo \"\$f: absent\"; done"
-    run "systemctl show $UNIT -p SupplementaryGroups -p DeviceAllow"
+    run "systemctl show $UNIT -p SupplementaryGroups -p PAMName -p Environment"
     run "ls ~/Apps 2>/dev/null | sed 's/^/app: /' || true"
     run "$APP_LOG 12 2>/dev/null || true"
     exit 0
@@ -254,7 +152,7 @@ if [ "$CROSS" = yes ]; then
     # rebuild what the other left, forever.
     HERE=$(cd "$(dirname "$0")" && pwd)
     XT="$HERE/target/cross"
-    mkdir -p "$XT/home"
+    mkdir -p "$XT"
     # Which command builds the image: BuildKit is what docker means by a builder from
     # 23 on, and the CLI reaches it through the buildx plugin. Without that plugin
     # `docker build` falls back to the classic builder and says so on every run, and
@@ -273,24 +171,30 @@ if [ "$CROSS" = yes ]; then
         exit 1
     fi
     started=$SECONDS
-    # As the invoking user, so nothing in the tree comes back owned by root. The
-    # profile overrides are the device build's, so the two produce the same binary.
-    docker run --rm -u "$(id -u):$(id -g)" \
+    # The profile overrides are the device build's, so the two produce the same binary.
+    # target/ and the cargo home live in docker volumes: a bind mount from macOS
+    # truncates mtimes, so cargo took every crate for changed and rebuilt it all.
+    # The container runs as root to write those volumes, so the one file it puts in
+    # the tree is handed back to the invoking user.
+    docker run --rm \
         -v "$HERE:/src" -w /src \
-        -v "$XT:/target" -e CARGO_TARGET_DIR=/target \
-        -v "$XT/home:/cargo" -e CARGO_HOME=/cargo \
+        -e HOST_OWNER="$(id -u):$(id -g)" \
+        -v flipctl-cross-target:/target -e CARGO_TARGET_DIR=/target \
+        -v flipctl-cargo-home:/cargo -e CARGO_HOME=/cargo \
         -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         -e FLIPCTL_COMMIT="$COMMIT" \
         flipctl-cross \
-        cargo build --release --target aarch64-unknown-linux-gnu \
+        sh -ec 'cargo build --release --target aarch64-unknown-linux-gnu \
             -p flipctl --features device,slint,remote,wayland,gpu
+            cp /target/aarch64-unknown-linux-gnu/release/flipctl /src/target/cross/flipctl
+            chown "$HOST_OWNER" /src/target/cross/flipctl'
     echo "== cross-built in $((SECONDS - started))s =="
     # Pushed as a file rather than built there, so the install below is the same
     # rename either way.
     BUILT="~/$DEST/flipctl.cross"
     run "mkdir -p ~/$DEST" </dev/null
     run "cat > ~/$DEST/flipctl.cross && chmod 755 ~/$DEST/flipctl.cross" \
-        < "$XT/aarch64-unknown-linux-gnu/release/flipctl"
+        < "$XT/flipctl"
 else
 
 echo "== building on the device =="
@@ -365,10 +269,6 @@ run "sudo install -m 755 $BUILT $BIN.new && \
      sudo mkdir -p $SHARE/assets/remote && \
      sudo cp -a ~/$DEST/crates/flipper-ui/assets/remote/. $SHARE/assets/remote/"
 
-if [ "$APPS" = yes ]; then
-    push_apps
-fi
-
 # What a bundle needs from the machine, until the image ships it (systemd/README.md
 # lists the same things as the image's obligation). The AppImage runtime mounts a
 # bundle through fuse3's setuid fusermount3; without it flipctl unpacks each launch
@@ -389,8 +289,18 @@ run "sudo tee /etc/sysusers.d/flipctl.conf >/dev/null && sudo systemd-sysusers /
     < "$SYSD/flipctl.sysusers.conf"
 run "sudo tee /etc/udev/rules.d/70-flipctl-devices.rules >/dev/null && \
      sudo udevadm control --reload && \
-     sudo udevadm trigger -s gpio -s usb -s spidev -c change" \
+     sudo udevadm trigger -s gpio -s usb -s spidev -s leds -c change && \
+     sudo udevadm trigger -s typec -c add && \
+     sudo udevadm trigger -s power_supply -y 'tcpm-source-psy-*' -c add" \
     < "$SYSD/70-flipctl-devices.rules"
+# The user lingers, so /run/user/1000, its bus and PipeWire live without a login:
+# flipctl runs outside one (systemd/flipctl.service).
+run "sudo loginctl enable-linger user" </dev/null
+# Outside a session polkit refuses NetworkManager to the user; polkitd rereads
+# its rules directory on change.
+run "sudo mkdir -p /etc/polkit-1/rules.d && \
+     sudo tee /etc/polkit-1/rules.d/50-flipctl-networkmanager.rules >/dev/null" \
+    < "$SYSD/50-flipctl-networkmanager.rules"
 run "sudo tee /etc/modules-load.d/flipctl-devices.conf >/dev/null && \
      sudo systemctl restart systemd-modules-load.service" \
     < "$SYSD/flipctl-devices.conf"
@@ -400,6 +310,15 @@ run "f=/etc/wireplumber/wireplumber.conf.d/60-flipctl-uac2.conf; new=\$(cat); \
      printf '%s\n' \"\$new\" | sudo tee \"\$f\" >/dev/null && \
      XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user try-restart wireplumber; fi" \
     < "$SYSD/60-flipctl-uac2.conf"
+# ModemManager in debug mode, for the per-antenna readings (the file says why). Only
+# restarted when the drop-in changes: a restart drops cellular for about 20 s.
+if ! run "cmp -s /etc/systemd/system/ModemManager.service.d/50-flipctl-debug.conf -" \
+    < "$SYSD/modemmanager-debug.conf"; then
+    run "sudo mkdir -p /etc/systemd/system/ModemManager.service.d && \
+         sudo tee /etc/systemd/system/ModemManager.service.d/50-flipctl-debug.conf >/dev/null && \
+         sudo systemctl daemon-reload && sudo systemctl restart ModemManager" \
+        < "$SYSD/modemmanager-debug.conf"
+fi
 
 # The unit itself, where the machine has none. Stock profiles do not ship it -- it has
 # always been installed by hand -- so a deploy onto a freshly installed profile otherwise
@@ -412,16 +331,26 @@ if ! run "systemctl cat $UNIT.service >/dev/null 2>&1"; then
 fi
 
 echo "== restarting $UNIT.service ($MODE) =="
-# The unit's device and group lines go in here too, not only in systemd/flipctl.service:
-# a machine that came with its own unit keeps it, so the deploy carries what flipctl
-# needs rather than assuming the shipped unit grants it. Both settings are lists that
-# add to whatever the unit already says, so this is safe on a unit that has them, and
-# they are read from the unit here rather than written twice.
+# The unit's group, environment and ordering lines go in here too, not only in
+# systemd/flipctl.service: a machine that came with its own unit keeps it, so the deploy
+# carries what flipctl needs rather than assuming the shipped unit grants it. They are
+# read from the unit here rather than written twice. An older unit ran flipctl in a
+# login session behind a device filter, with a pkill on stop for what the session
+# scope kept, and with plugdev; the empty assignments clear those, and the two lists
+# before the unit's own.
 run "sudo mkdir -p $(dirname "$DROPIN") && sudo tee $DROPIN >/dev/null" <<EOF
+[Unit]
+$(grep -E '^(Wants|After)=user-runtime-dir' "$SYSD/$UNIT.service")
 [Service]
 ExecStart=
 ExecStart=$BIN $ARGS
-$(grep -E '^(DeviceAllow|SupplementaryGroups)=' "$SYSD/$UNIT.service")
+PAMName=
+DevicePolicy=auto
+DeviceAllow=
+ExecStopPost=
+Environment=
+SupplementaryGroups=
+$(grep -E '^(SupplementaryGroups|Environment)=' "$SYSD/$UNIT.service")
 EOF
 # Not fatal here: a unit that fails to come up is reported below, with its log,
 # which is more use than the shell aborting on the restart's exit status.

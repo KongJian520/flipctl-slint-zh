@@ -26,7 +26,7 @@ use crate::sysinfo::output;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
-    /// Subvolume name, e.g. `@Minimal` or `@Desktop__My-Games__`.
+    /// Subvolume name, e.g. `@Basic` or `@Basic__My-Games__`.
     pub name: String,
     /// The profile currently running.
     pub booted: bool,
@@ -241,8 +241,8 @@ pub fn version_rank(version: &str) -> (u32, u32, u32) {
 /// The PATH to run a tool with: root's, as this system declares it.
 ///
 /// A tool resolves programs of its own -- boot-profile calls kexec, the size walk
-/// calls btrfs -- and those live in the sbin directories, which a login session's
-/// PATH leaves out. A child inherits ours, so a boot started from flipctl died with
+/// calls btrfs -- and those live in the sbin directories, which the unit's PATH
+/// leaves out. A child inherits ours, so a boot started from flipctl died with
 /// "kexec not installed (kexec-tools)" on a machine carrying /usr/sbin/kexec.
 ///
 /// Read rather than written down: `ENV_SUPATH` in /etc/login.defs is where a system
@@ -289,10 +289,20 @@ pub(crate) fn tool(args: &[&str]) -> Command {
         cmd.args(&args[1..]);
         cmd
     };
-    if let Some(path) = tool_path() {
-        cmd.env("PATH", path);
-    }
+    // Without a login.defs, as in recovery, the tools still call each other by name
+    // and live in the admin directories the unit's PATH leaves out.
+    match tool_path() {
+        Some(path) => cmd.env("PATH", path),
+        None => cmd.env("PATH", admin_path()),
+    };
     cmd
+}
+
+/// The inherited PATH with the admin directories `which` also looks in.
+fn admin_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).chain(ADMIN.map(std::path::PathBuf::from)))
+        .unwrap_or(path)
 }
 
 pub(crate) fn sudo(args: &[&str]) -> Option<String> {
@@ -331,11 +341,14 @@ pub fn available() -> bool {
 /// resolved through the child's PATH, which on Debian includes /usr/local/sbin and
 /// under BusyBox init does not -- so the boot menu image found the tools, ran none of
 /// them, and drew an empty list with nothing to say about it.
-fn which(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn which(name: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let admin = ["/usr/local/sbin", "/usr/sbin", "/sbin"].map(std::path::PathBuf::from);
+    let admin = ADMIN.map(std::path::PathBuf::from);
     std::env::split_paths(&path).chain(admin).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
+
+/// Where the profile tools are installed, whatever PATH flipctl was started with.
+const ADMIN: [&str; 3] = ["/usr/local/sbin", "/usr/sbin", "/sbin"];
 
 /// The partition type every filesystem of ours carries: the Discoverable Partitions
 /// Spec's Linux root for arm64.
@@ -894,11 +907,8 @@ pub fn parse_conf(name: &str, text: &str) -> Option<Conf> {
 /// User overlays are not part of this. What somebody dropped into /etc/kernel/dtbo is
 /// theirs, `add-dtbo` is what manages it, and this touches only the overlays an entry
 /// carries because the image put them there.
-pub const VIDEO_OUT: &[(&str, &str)] = &[
-    ("", "HDMI 4k"),
-    ("rk3576-dp-4k-hdmi-2.5k", "DisplayPort 4k"),
-    ("rk3576-no-graphics", "Headless"),
-];
+pub const VIDEO_OUT: &[(&str, &str)] =
+    &[("", "HDMI 4k"), ("rk3576-dp-4k-hdmi-2.5k", "DisplayPort 4k"), ("rk3576-no-graphics", "Off")];
 
 /// Which of them a profile is on: what its newest entry that this setting is written
 /// to says, so the row reads back what the write put there.
@@ -1474,7 +1484,7 @@ pub fn parse_listing(
     out
 }
 
-/// The base name inside an origin, e.g. `@Desktop_968_stock` gives `Desktop`.
+/// The base name inside an origin, e.g. `@Basic_968_stock` gives `Basic`.
 pub fn origin_base(origin: &str) -> String {
     let trimmed = origin.trim_start_matches('@');
     let Some(rest) = trimmed.strip_suffix("_stock") else {
@@ -1504,7 +1514,7 @@ pub fn obsolete_of(name: &str) -> Option<(&str, &str)> {
 /// was, then "obsolete" and its build. Anything else shows its plain name.
 ///
 /// A dash reads as a space either way. boot_menu.js only does that inside the
-/// brackets, which leaves an image called `@No-Graphics` reading as a subvolume
+/// brackets, which leaves an image called `@TV-Media-Box` reading as a subvolume
 /// name rather than as a name; every profile is spelled the same way here.
 pub fn display_name(name: &str) -> String {
     if let Some((profile, build)) = obsolete_of(name) {
@@ -1521,16 +1531,13 @@ pub fn display_name(name: &str) -> String {
 }
 
 /// Which icon a profile takes, keyed off its origin's base name and falling back
-/// to its own.
+/// to its own. Minimal and No Graphics are what Basic was called before.
 pub fn icon_key(name: &str, origin: &str) -> &'static str {
     let base = origin_base(origin);
     for candidate in [base.as_str(), name] {
         let n = candidate.to_lowercase();
-        if n.contains("graphics") {
-            return "graphics";
-        }
-        if n.contains("minimal") {
-            return "minimal";
+        if n.contains("basic") || n.contains("minimal") || n.contains("graphics") {
+            return "basic";
         }
         if n.contains("desktop") {
             return "desktop";
@@ -2056,7 +2063,7 @@ pub fn set_kernel(dev: &str, id: &str) -> Result<(), String> {
 ///
 /// `Profile::dev` is empty for the filesystem this system booted from, which every tool
 /// takes as its default. Anything else has to be named, or the tool acts on the booted
-/// drive instead: profile names repeat across drives, so deleting a card's @Minimal
+/// drive instead: profile names repeat across drives, so deleting a card's @Basic
 /// would delete the machine's own. In an initramfs there is no default to fall back on
 /// either -- the root is `rootfs`, which is not a block device, and the tool refuses.
 fn on_dev<'a>(tool: &'a str, dev: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
@@ -2320,16 +2327,17 @@ pub fn rename_dest(p: &Profile, text: &str) -> String {
 /// The actions offered for a profile.
 ///
 /// Rename and Delete are only offered on a profile a user made. The booted one
-/// cannot be deleted either, because `delete-profile` refuses it and there is no
-/// point offering what will fail.
+/// cannot be renamed or deleted either, because `rename-profile` and
+/// `delete-profile` refuse it and there is no point offering what will fail.
 pub fn edit_actions(p: &Profile) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = if is_user_profile(&p.name) {
         vec!["Rename", "Clone", "Factory Reset", "Delete", "Auto Start"]
     } else {
         vec!["Clone", "Factory Reset", "Auto Start"]
     };
+    // The tools refuse both on the running profile.
     if p.booted {
-        out.retain(|a| *a != "Delete");
+        out.retain(|a| *a != "Delete" && *a != "Rename");
     }
     // Only the machine's own storage can be marked: what boots by itself is the first
     // entry there, and a card's own order says what that card would boot on its own

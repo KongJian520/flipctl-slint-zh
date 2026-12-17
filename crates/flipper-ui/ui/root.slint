@@ -9,23 +9,25 @@ import { FlipperTheme } from "@theme";
 import { MenuBody, ListItem } from "list.slint";
 import { IdleBody, IdleLine } from "idle.slint";
 import { LogBody } from "log.slint";
-import { Modal } from "modal.slint";
+import { Modal, TextPageWindow } from "modal.slint";
 import { DetailBody, DetailRow } from "detail.slint";
 import { EthernetBody, EthLink, EthDetailRow } from "ethernet.slint";
 import { WifiBody, WifiRow, WifiNetRow, WifiDetailRow } from "wifi.slint";
+import { PortraitBar } from "portrait.slint";
+import { ModemBody, ModemRun, ModemItem } from "modem.slint";
 import { BootBody, BootRow, BootPopupRow } from "boot.slint";
 import { TextInputBody, KbCell } from "keyboard.slint";
 import { SwitcherBody, SwitchCard } from "switcher.slint";
 import { CardsBody, CardItem } from "card.slint";
 import { ChoicePopup, ChoiceView, ChoiceRow, ChoiceLine } from "choice.slint";
 
-export { ListItem, IdleLine, DetailRow, EthLink, EthDetailRow, WifiRow, WifiNetRow, WifiDetailRow, BootRow, BootPopupRow, KbCell, SwitchCard, CardItem, ChoiceView, ChoiceRow, ChoiceLine }
+export { ListItem, IdleLine, DetailRow, EthLink, EthDetailRow, WifiRow, WifiNetRow, WifiDetailRow, ModemRun, ModemItem, BootRow, BootPopupRow, KbCell, SwitchCard, CardItem, ChoiceView, ChoiceRow, ChoiceLine }
 
 // Idle is the root. The menu opens over it and the app list over that. There are no
 // screens for an app to be shown on: an app draws its own, and what flipctl puts up
 // while one is running is the app's own frame. `app_log` is ours, the log of an
 // install.
-export enum Screen { idle, menu, detail, ethernet, wifi, boot, apps, app_log, text_input, switcher, manager, manager_info }
+export enum Screen { idle, menu, detail, ethernet, wifi, modem, boot, apps, app_log, text_input, switcher, manager, manager_info }
 
 export component Root inherits Window {
     width: FlipperTheme.panel_w;
@@ -46,6 +48,15 @@ export component Root inherits Window {
     in property <bool> modem_available;
     in property <string> access_tech: "--";
     in property <int> modem_quality;
+
+    // Show the portrait bar, for the one render that lifts a turned app's status strip.
+    //
+    // A turned app's top edge is the panel's short side, so the landscape bar cannot be
+    // rotated onto it: the battery would be cropped off the end. The bar it needs is
+    // `PortraitBar`, and the platform here hands out one window - the panel's - so a
+    // component cannot be rendered by itself. Drawn into this scene at a known corner and
+    // lifted back out is how the same component reaches a turned app's glass.
+    in property <bool> portrait_strip: false;
 
     // Idle screen.
     in property <int> battery_temp: -32768;
@@ -86,6 +97,21 @@ export component Root inherits Window {
     in property <int> scroll;
     in property <int> total;
     in property <int> tick;
+    // The desktop.js home screen; off for the Desktop Computer and Basic profiles' own.
+    in property <bool> idle_classic: true;
+    in property <bool> idle_anim;
+    in property <bool> idle_mascot;
+    in property <string> idle_joke;
+    in property <string> idle_joke_sub;
+    in property <bool> idle_talk;
+    in property <string> idle_joke_typed;
+    in property <string> idle_joke_sub_typed;
+    in property <bool> idle_mouth;
+    in property <int> idle_anim_frame;
+    in property <int> idle_anim_x;
+    in property <int> idle_anim_y;
+    in property <int> idle_anim_w;
+    in property <int> idle_anim_h;
     // An app that has been started and has not drawn yet. The screen it was opened
     // from stays underneath a wash with the spinner over it, so a second of an
     // interpreter starting reads as the machine working rather than as a screen that
@@ -99,6 +125,9 @@ export component Root inherits Window {
     // Set to open the menu as a submenu, e.g. "> Network". Empty for the main
     // menu, which anchors 3px higher and draws no trail.
     in property <string> breadcrumb;
+    // The main menu's first row as a card, and the grey line under its name.
+    in property <bool> menu_head_card;
+    in property <string> menu_head_info;
     // Which chevron on the selected toggle row is flashing: 0 none, 1 left, 2 right.
     in property <int> arrow_pressed;
 
@@ -122,6 +151,25 @@ export component Root inherits Window {
     in property <[EthDetailRow]> eth_detail_rows;
     in property <length> eth_detail_offset;
     in property <length> eth_detail_content_h;
+
+    // A detail screen's action row, when it has one, and its press.
+    in property <int> detail_selected: -1;
+    in property <bool> detail_row_pressed;
+
+    // The 5G Modem app's main screen, laid out by flipper_ui::modem::main_view.
+    in property <[ModemRun]> modem_runs;
+    in property <[ModemItem]> modem_items;
+    in property <[length]> modem_dividers;
+    in property <int> modem_selected;
+    in property <bool> modem_pressed;
+    in property <bool> modem_bars_show;
+    in property <length> modem_bars_x;
+    in property <length> modem_bars_y;
+    in property <int> modem_bars_lit;
+    in property <int> modem_bars_item;
+    in property <string> modem_message;
+    in property <[string]> modem_buttons;
+    in property <int> modem_pressed_slot: -1;
 
     // The Wi-Fi page, and whichever of its modals is open.
     in property <[WifiRow]> wifi_rows;
@@ -164,8 +212,6 @@ export component Root inherits Window {
     in property <int> boot_pressed_slot: -1;
     in property <bool> boot_loading;
     in property <int> boot_spin_frame;
-    // Non-empty while a profile is being kexec'd, which takes the whole panel.
-    in property <string> boot_booting;
     // The Info or Edit popup over the boot menu.
     in property <bool> boot_popup_open;
     in property <string> boot_popup_title;
@@ -217,6 +263,10 @@ export component Root inherits Window {
 
     // Blocking dialog over whatever screen is showing. Non-empty lines open it.
     in property <[string]> modal_lines;
+    // text_page_window, shown while its title is set.
+    in property <string> text_page_title;
+    in property <string> text_page_body;
+    in property <int> text_page_icon;
     in property <string> modal_left;
     in property <string> modal_right;
     in property <int> modal_pressed_slot: -1;
@@ -231,6 +281,12 @@ export component Root inherits Window {
     in property <bool> choice_has_backdrop;
     in property <int> choice_pressed_slot: -1;
 
+    in property <string> eth_disconnected: "Disconnected";
+    in property <string> kb_discard_question: "Discard changes?";
+    in property <string> kb_discard_detail: "Your text won't be saved.";
+    in property <string> boot_size_caption: "Size:";
+    in property <string> idle_label_cpu_temp;
+    in property <string> idle_label_power_usage;
     in property <string> idle_label_temperature;
     in property <string> idle_label_power_flow;
     in property <string> idle_label_profile;
@@ -243,6 +299,7 @@ export component Root inherits Window {
         wifi_connected: root.wifi_connected;
         wifi_quality: root.wifi_quality;
         ethernet: root.ethernet;
+        recording: root.recording;
         modem_available: root.modem_available;
         access_tech: root.access_tech;
         modem_quality: root.modem_quality;
@@ -250,6 +307,8 @@ export component Root inherits Window {
         cpu_temp: root.cpu_temp;
         power_mw: root.power_mw;
         label_temperature: root.idle_label_temperature;
+        label_cpu_temp: root.idle_label_cpu_temp;
+        label_power_usage: root.idle_label_power_usage;
         label_power_flow: root.idle_label_power_flow;
         label_profile: root.idle_label_profile;
         label_hostname: root.idle_label_hostname;
@@ -260,6 +319,21 @@ export component Root inherits Window {
         link_offset: root.link_offset;
         buttons: root.idle_buttons;
         pressed_slot: root.idle_pressed_slot;
+        classic: root.idle_classic;
+        anim: root.idle_anim;
+        profile_desktop: root.idle_anim;
+        mascot: root.idle_mascot;
+        joke: root.idle_joke;
+        joke_sub: root.idle_joke_sub;
+        talk: root.idle_talk;
+        joke_typed: root.idle_joke_typed;
+        joke_sub_typed: root.idle_joke_sub_typed;
+        mouth: root.idle_mouth;
+        anim_frame: root.idle_anim_frame;
+        anim_x: root.idle_anim_x;
+        anim_y: root.idle_anim_y;
+        anim_w: root.idle_anim_w;
+        anim_h: root.idle_anim_h;
     }
 
     // The app list and an app's form are both lists of label/value rows, so they
@@ -271,6 +345,7 @@ export component Root inherits Window {
         wifi_connected: root.wifi_connected;
         wifi_quality: root.wifi_quality;
         ethernet: root.ethernet;
+        recording: root.recording;
         modem_available: root.modem_available;
         access_tech: root.access_tech;
         modem_quality: root.modem_quality;
@@ -298,6 +373,7 @@ export component Root inherits Window {
         wifi_connected: root.wifi_connected;
         wifi_quality: root.wifi_quality;
         ethernet: root.ethernet;
+        recording: root.recording;
         modem_available: root.modem_available;
         access_tech: root.access_tech;
         modem_quality: root.modem_quality;
@@ -328,6 +404,8 @@ export component Root inherits Window {
         at_end: root.detail_at_end;
         buttons: root.detail_buttons;
         pressed_slot: root.detail_pressed_slot;
+        selected: root.screen == Screen.detail ? root.detail_selected : -1;
+        row_pressed: root.detail_row_pressed;
     }
 
     // The whole panel, status bar and soft keys included: every row of height is
@@ -359,6 +437,7 @@ export component Root inherits Window {
     }
 
     if root.screen == Screen.ethernet: EthernetBody {
+        disconnected_text: root.eth_disconnected;
         battery: root.battery;
         charging: root.charging;
         wifi_connected: root.wifi_connected;
@@ -416,7 +495,35 @@ export component Root inherits Window {
         modal_bar_offset: root.wifi_modal_bar_offset;
     }
 
+    if root.screen == Screen.modem: ModemBody {
+        battery: root.battery;
+        charging: root.charging;
+        wifi_connected: root.wifi_connected;
+        wifi_quality: root.wifi_quality;
+        ethernet: root.ethernet;
+        recording: root.recording;
+        modem_available: root.modem_available;
+        access_tech: root.access_tech;
+        modem_quality: root.modem_quality;
+        runs: root.modem_runs;
+        items: root.modem_items;
+        dividers: root.modem_dividers;
+        selected: root.modem_selected;
+        pressed: root.modem_pressed;
+        bars_show: root.modem_bars_show;
+        bars_x: root.modem_bars_x;
+        bars_y: root.modem_bars_y;
+        bars_lit: root.modem_bars_lit;
+        bars_item: root.modem_bars_item;
+        message: root.modem_message;
+        breadcrumb: root.breadcrumb;
+        buttons: root.modem_buttons;
+        pressed_slot: root.modem_pressed_slot;
+    }
+
     if root.screen == Screen.text_input: TextInputBody {
+        discard_question: root.kb_discard_question;
+        discard_detail: root.kb_discard_detail;
         battery: root.battery;
         charging: root.charging;
         wifi_connected: root.wifi_connected;
@@ -457,6 +564,7 @@ export component Root inherits Window {
     }
 
     if root.screen == Screen.boot: BootBody {
+        size_caption: root.boot_size_caption;
         heading: "OS Profiles";
         rows: root.boot_rows;
         selected: root.boot_selected;
@@ -467,8 +575,8 @@ export component Root inherits Window {
         buttons: root.boot_buttons;
         pressed_slot: root.boot_pressed_slot;
         loading: root.boot_loading;
+        spinner: true;
         spin_frame: root.boot_spin_frame;
-        booting: root.boot_booting;
         popup_open: root.boot_popup_open;
         popup_title: root.boot_popup_title;
         popup_icon: root.boot_popup_icon;
@@ -509,9 +617,17 @@ export component Root inherits Window {
         pressed_slot: root.menu_pressed_slot;
         breadcrumb: root.breadcrumb;
         arrow_pressed: root.arrow_pressed;
+        head_card: root.menu_head_card;
+        head_info: root.menu_head_info;
     }
 
     // Over everything, including the soft bar: the dialog owns both keys it shows.
+    if root.text_page_title != "": TextPageWindow {
+        title: root.text_page_title;
+        body: root.text_page_body;
+        icon: root.text_page_icon;
+    }
+
     if root.modal_lines.length > 0: Modal {
         lines: root.modal_lines;
         left_label: root.modal_left;
@@ -548,5 +664,27 @@ export component Root inherits Window {
         backdrop: root.choice_backdrop;
         has_backdrop: root.choice_has_backdrop;
         pressed_slot: root.choice_pressed_slot;
+    }
+
+    // The portrait bar, parked in the scene's bottom-left corner.
+    //
+    // It is only visible for the render that lifts a turned app's status strip, and the
+    // corner it occupies is read by `portrait_strip_at()` in `bin/flipctl` - so the numbers
+    // below and that function are two halves of one contract. Move one without the other
+    // and the bar is cut out of the wrong place.
+    // Bottom-left because the idle screen leaves paper there: a stray frame of this bar on
+    // the panel would be text in a corner rather than a bar across the top.
+    if root.portrait_strip: PortraitBar {
+        x: 0;
+        y: root.height - FlipperTheme.status_bar_h;
+        battery: root.battery;
+        charging: root.charging;
+        wifi_connected: root.wifi_connected;
+        wifi_quality: root.wifi_quality;
+        ethernet: root.ethernet;
+        recording: root.recording;
+        modem_available: root.modem_available;
+        access_tech: root.access_tech;
+        modem_quality: root.modem_quality;
     }
 }

@@ -3,13 +3,16 @@
 //! Three consumers: flipperos-installer (size-critical, maskrom-loaded),
 //! flipper-boot-menu (Falcon initramfs) and flipctl, the system launcher.
 
+pub mod anim;
 pub mod app;
 pub mod battery;
 pub mod boot;
 pub mod boot_menu;
 pub mod bundle;
 pub mod catalogue;
+pub mod charging;
 pub mod claim;
+pub mod component;
 pub mod dropdown;
 #[cfg(feature = "device")]
 pub mod evdev;
@@ -27,7 +30,11 @@ pub mod kms;
 pub mod layout;
 pub mod leds;
 pub mod log;
+pub mod mascot;
+pub mod mm;
+pub mod modem;
 pub mod net;
+pub mod net_leds;
 pub mod netlink;
 pub mod nl80211;
 pub mod old_flipctl_loader;
@@ -40,7 +47,10 @@ pub mod profile_update;
 pub mod remote;
 pub mod route_watch;
 pub mod scale;
+pub mod screen_rec;
 pub mod script;
+pub mod settings;
+pub mod simsel;
 #[cfg(feature = "slint")]
 pub mod slint_render;
 pub mod status;

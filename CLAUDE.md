@@ -62,20 +62,20 @@ manifest `script.rs` lifts out of a `# /// flipctl` block in its head. Three thi
 there are easy to undo by accident:
 
 - **Never execute either kind to learn what it is.** The folder is where a person drops
-  anything, and the scan runs in a unit with GPIO and USB open. `--appimage-extract`
-  would be the easy way and is the wrong one; so would running a script for its
-  `__doc__`.
+  anything, and the scan runs in a unit with GPIO open and passwordless sudo.
+  `--appimage-extract` would be the easy way and is the wrong one; so would running
+  a script for its `__doc__`.
 - **The stamp is size plus mtime to the nanosecond.** squashfs pads to 4K, so two
   bundles of one app differ in content and not in size; seconds were not enough.
 - **The manifest is the marker, and `wayland` non-empty is the rule.** A stock
   AppImage and a plain script have neither and are skipped once: a bundle by the stamp
   beside its cache, a script by a set the process keeps, since it caches nothing.
 
-`tools/appimage/build.sh` makes the bundles on the host, and nothing aarch64 runs
-there: cargo cross in `flipctl-cross`, staging in `flipctl-bundle`, appimagetool's
-mksquashfs, the aarch64 runtime prepended as a file. Both tools are pinned in
-`tools/appimage/tools.lock`. A framework app links `libc`, `libm` and `libgcc_s` and
-the build fails by name on anything more.
+The apps and their bundler live in flipperdevices/flipctl-apps. Each pins a revision
+of this repository, by `git` and `rev` in its Cargo.toml or in a `framework.lock`, so
+a change to `flipctl-app` or `ui/` reaches an app only when its pin moves. The socket
+does not wait for a pin: a bundle already on a device asks whatever flipctl it finds
+for `/status` and the rest of `ipc.rs`, so keep that protocol compatible.
 
 A bundle started from a desktop hands itself to flipctl through `flipctl open` and the
 socket in `ipc.rs`; hosted, it gets `FLIPCTL_HOSTED=1`. Its window belongs to a
@@ -146,9 +146,10 @@ changes screen.
 
 1. **Every pixel must hold a design-token value.** `tests/render.rs` and
    `tests/wifi.rs` render each screen and fail on any grey absent from
-   `tokens.toml`, naming coordinates. Two exemptions: sprite boxes (the icons are
-   6-bit greyscale so their edges survive) and a modal scrim, where only the exact
-   75%-white composite of a token is allowed.
+   `tokens.toml`, naming coordinates. Three exemptions: sprite boxes (the icons are
+   6-bit greyscale so their edges survive), a modal scrim, where only the exact
+   75%-white composite of a token is allowed, and the Desktop Computer and Basic home
+   screens' drawn art, less whatever is drawn over it.
 2. **Font size is always 16px** and `SLINT_FONT_SIZES` is pinned to it. The pixel
    fonts rasterise with zero partial coverage at 16 and antialias at 15 or 17.
 3. **`font-family` takes the family name.** `"FlipCTL Title"`, not the file's name

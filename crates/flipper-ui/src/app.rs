@@ -20,6 +20,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::key::FlipperKey;
+
 /// The manifest, at the root of a bundle.
 pub const MANIFEST: &str = "app.toml";
 
@@ -33,6 +35,36 @@ pub enum Rotate {
     Left,
     /// Portrait the other way, the panel's right edge up.
     Right,
+}
+
+impl Rotate {
+    /// A key as the app sees it, given the way the panel is turned.
+    ///
+    /// The compositor turns the app's frame onto the glass, so the app's `up` is not the
+    /// panel's up: with the panel's left edge held upward, the app's top edge is the
+    /// panel's left edge, and the four directions are a quarter turn around. Forwarding
+    /// them unturned is a page whose d-pad works in panel coordinates - pressing Right
+    /// walks down the list, which looks like a broken app rather than a turned one.
+    ///
+    /// Only the four directions turn. Everything else is a named button and keeps its
+    /// meaning: Ok is Ok wherever it is, and the soft row's order is the silkscreen's,
+    /// which is a property of the hardware and not of the app's frame.
+    pub fn turn_key(self, key: FlipperKey) -> FlipperKey {
+        match (self, key) {
+            // Read with the panel's left edge up: the page's right is the panel's up, so
+            // the app's directions come back one quarter counter-clockwise.
+            (Self::Left, FlipperKey::Up) => FlipperKey::Right,
+            (Self::Left, FlipperKey::Right) => FlipperKey::Down,
+            (Self::Left, FlipperKey::Down) => FlipperKey::Left,
+            (Self::Left, FlipperKey::Left) => FlipperKey::Up,
+            // The other way round, so the quarter turn goes the other way.
+            (Self::Right, FlipperKey::Up) => FlipperKey::Left,
+            (Self::Right, FlipperKey::Left) => FlipperKey::Down,
+            (Self::Right, FlipperKey::Down) => FlipperKey::Right,
+            (Self::Right, FlipperKey::Right) => FlipperKey::Up,
+            _ => key,
+        }
+    }
 }
 
 /// An app found on disk, before it runs.
@@ -88,6 +120,13 @@ pub struct AppEntry {
     /// than drawing a picture of one, and simply loses its top 13 pixels. An app on the
     /// framework fills the real bar in itself and leaves this off.
     pub status: bool,
+    /// Whether Back sends the app straight to the background, `back_leaves = true`.
+    ///
+    /// Off by default: an app gets Back, goes back a step itself and asks flipctl
+    /// for the background with `POST /leave` when there is none left. A program not
+    /// written for the panel cannot ask, so it turns this on and flipctl keeps Back
+    /// for itself, or the app would have no way out.
+    pub back_leaves: bool,
     /// Which way the app's picture is turned relative to the panel.
     ///
     /// The panel is landscape and some apps are drawn portrait, to be read with the
@@ -110,6 +149,12 @@ pub struct AppEntry {
 }
 
 impl AppEntry {
+    /// Whether Back goes to the app when it runs through `via`. A script's keys are
+    /// its launcher's code, so the launcher's manifest is the one that says.
+    pub fn takes_back(&self, via: Option<&AppEntry>) -> bool {
+        !via.unwrap_or(self).back_leaves
+    }
+
     /// The program to run and the arguments to pass it.
     ///
     /// Through a shell, because what runs is a command line: the bundle, quoted, or
@@ -267,6 +312,28 @@ pub fn xdg_home(var: &str, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| home().join(fallback))
 }
 
+/// How an icon carried inline starts: in a script's block, or in a catalogue entry.
+pub const EMBEDDED_PNG: &str = "data:image/png;base64,";
+
+/// The PNG inside an inline icon, or None for one that is not a base64 PNG.
+pub fn embedded_png(icon: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+
+    let data = icon.strip_prefix(EMBEDDED_PNG)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+}
+
+/// Put an icon at `file`, so the rest of flipctl sees a file like any other. Written
+/// only when it changed, since the list's icon cache goes by the file's mtime.
+pub(crate) fn keep_icon(file: &Path, png: &[u8]) -> bool {
+    if std::fs::read(file).ok().as_deref() == Some(png) {
+        return true;
+    }
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).and_then(|_| std::fs::write(file, png)).is_ok()
+}
+
 /// The launcher `entry` runs through, if it asks for one.
 ///
 /// `Ok(None)` for a program of its own, the first bundle providing the runtime
@@ -405,6 +472,7 @@ pub fn parse_manifest(
         size: py_size(src, "size"),
         audio: py_bool(src, "audio").unwrap_or(false),
         status: py_bool(src, "status").unwrap_or(false),
+        back_leaves: py_bool(src, "back_leaves").unwrap_or(false),
         rotate: match py_string(src, "rotate").unwrap_or_default().as_str() {
             "left" => Rotate::Left,
             "right" => Rotate::Right,
@@ -807,6 +875,18 @@ mod tests {
         );
     }
 
+    /// Back goes to a script when its launcher takes it, whatever the script says.
+    #[test]
+    fn a_script_takes_back_as_its_launcher_does() {
+        let python = AppEntry { provides: "python".into(), ..Default::default() };
+        let old = AppEntry { back_leaves: true, ..Default::default() };
+        let script = AppEntry { runtime: "python".into(), back_leaves: true, ..Default::default() };
+        assert!(script.takes_back(Some(&python)));
+        assert!(!AppEntry::default().takes_back(Some(&old)));
+        assert!(AppEntry::default().takes_back(None));
+        assert!(!old.takes_back(None));
+    }
+
     /// A space in a file name stays inside one shell word, with or without a launcher.
     #[test]
     fn the_launch_line_quotes_the_bundle() {
@@ -835,5 +915,54 @@ mod tests {
         assert_eq!(args[0], Path::new("-c"));
         assert_eq!(args[1], Path::new("'/home/user/Apps/My Radio.AppImage'"));
         assert!(app.work_dir().ends_with("flipctl/apps/My Radio"));
+    }
+
+    /// A portrait app's d-pad is a quarter turn from the panel's.
+    ///
+    /// The compositor turns the app's frame onto the glass, so the panel's Up is the page's
+    /// Right. Forwarding the four directions unturned is a page whose up and down do
+    /// nothing and whose left and right walk the list, which reads as a broken app.
+    #[test]
+    fn a_turned_app_gets_its_directions_turned() {
+        use FlipperKey::{Down, Left, Right, Up};
+        const DIRS: [FlipperKey; 4] = [Up, Right, Down, Left];
+        const TURNED_LEFT: [FlipperKey; 4] = [Right, Down, Left, Up];
+        for (panel, page) in DIRS.iter().zip(TURNED_LEFT) {
+            assert_eq!(Rotate::Left.turn_key(*panel), page, "left: {panel:?}");
+        }
+        // The other turn is the opposite rotation, so its four run the other way:
+        // Up -> Left, Right -> Up, Down -> Right, Left -> Down.
+        const TURNED_RIGHT: [FlipperKey; 4] = [Left, Up, Right, Down];
+        for (panel, page) in DIRS.iter().zip(TURNED_RIGHT) {
+            assert_eq!(Rotate::Right.turn_key(*panel), page, "right: {panel:?}");
+        }
+        // A quarter turn is its own inverse after four presses, which is what makes the two
+        // directions a rotation rather than an arbitrary table.
+        let mut k = Up;
+        for _ in 0..4 {
+            k = Rotate::Left.turn_key(k);
+        }
+        assert_eq!(k, Up, "four turns of a key are the key again");
+        // And the two directions undo each other, which is what a device held the other way
+        // up needs them to do.
+        for k in DIRS {
+            assert_eq!(Rotate::Left.turn_key(Rotate::Right.turn_key(k)), k);
+        }
+    }
+
+    /// Everything that is not a direction keeps its meaning through the turn.
+    #[test]
+    fn a_turned_app_keeps_its_named_buttons() {
+        use FlipperKey::{AppSwitch, Back, Edit, Escape, Ok, Power, Ptt, Run, View};
+        let named = [Ok, Back, Escape, View, Power, Edit, Run, Ptt, AppSwitch];
+        for turn in [Rotate::None, Rotate::Left, Rotate::Right] {
+            for key in named {
+                assert_eq!(turn.turn_key(key), key, "{turn:?} moved {key:?}");
+            }
+        }
+        // Landscape is the identity on every key.
+        for key in FlipperKey::ALL {
+            assert_eq!(Rotate::None.turn_key(key), key);
+        }
     }
 }

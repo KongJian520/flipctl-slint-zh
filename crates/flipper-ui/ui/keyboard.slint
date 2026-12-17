@@ -274,6 +274,8 @@ component TabSelector inherits Rectangle {
 }
 
 export component TextInputBody inherits Rectangle {
+    in property <string> discard_question: "Discard changes?";
+    in property <string> discard_detail: "Your text won't be saved.";
     in property <int> battery: PanelStatus.battery;
     in property <bool> charging: PanelStatus.charging;
     in property <bool> wifi_connected: PanelStatus.wifi_connected;
@@ -578,7 +580,7 @@ export component TextInputBody inherits Rectangle {
         Text {
             x: parent.mx + Math.floor((parent.mw - (self.width - 1px)) / 2 / 1px) * 1px;
             y: parent.my + 6px;
-            text: "Discard changes?";
+            text: root.discard_question;
             font-size: 16px;
             font-family: "FlipCTL RowActive";
             color: FlipperTheme.black;
@@ -586,7 +588,7 @@ export component TextInputBody inherits Rectangle {
         Text {
             x: parent.mx + Math.floor((parent.mw - (self.width - 1px)) / 2 / 1px) * 1px;
             y: parent.my + 23px;
-            text: "Your text won't be saved.";
+            text: root.discard_detail;
             font-size: 16px;
             color: FlipperTheme.dialog_body;
         }

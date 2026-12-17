@@ -283,13 +283,15 @@ pub struct View {
     pub countdown: i32,
     /// Seconds left, for the text beside the bar.
     pub remaining: i32,
-    /// The profile read is still in flight, so the list shows a spinner.
+    /// The profile read is still in flight, so the list is empty without saying so.
     pub loading: bool,
+    /// The load spinner frame, for the terminal and flipctl's OS Profiles.
     pub spin_frame: i32,
-    /// Non-empty while a profile is being booted, which takes the whole panel.
+    /// Non-empty while a profile is being booted. The panel keeps the list; the
+    /// terminal hands over.
     pub booting: String,
     /// The machine has been asked to reboot. The same commitment a boot is, and told
-    /// apart from it only because this one keeps the list on screen behind its popup.
+    /// apart from it only because this one says so in a popup over the list.
     pub going_down: bool,
     pub popup_open: bool,
     pub popup_title: String,
@@ -735,6 +737,15 @@ impl BootMenu {
 }
 
 impl BootMenu {
+    /// Whether nothing is running that leaving would hide the end of: no action in
+    /// its Busy popup and no boot or reboot under way. A popup that only shows or
+    /// asks something is left with the menu.
+    pub fn can_leave(&self) -> bool {
+        !matches!(self.popup, Some(Popup::Busy(..)))
+            && self.booting.is_none()
+            && self.rebooting.is_none()
+    }
+
     /// A key. Every one of them stops the countdown first: a person pressing buttons
     /// is not waiting for the default to be chosen for them.
     pub fn key(&mut self, event: KeyEvent) -> Outcome {
@@ -1228,7 +1239,7 @@ impl BootMenu {
         // Whatever was being read stops mattering here, and a read of ours in flight is
         // not free: a size walk holds a top-level mount for seconds, and the machine
         // leaves with that filesystem still mounted. The answers are dropped so nothing
-        // new starts and no spinner outlives the takeover; boot-profile unmounts what
+        // new starts and no spinner outlives the boot; boot-profile unmounts what
         // the tools still hold before it jumps.
         self.popup = None;
         self.space_rx = None;
@@ -1531,8 +1542,8 @@ impl BootMenu {
 
         // The two ways the machine can still be here after a boot: a boot that would not
         // load, which is the one boot failure a person can act on, and a dry run, which
-        // loaded the image and unloaded it again. Both have to take the takeover down and
-        // say so, or the panel claims a boot that never happened.
+        // loaded the image and unloaded it again. Both have to say so, or the panel
+        // stands still on a boot that never happened.
         let said = match self.booting.as_ref() {
             Some((label, rx)) => match rx.try_recv() {
                 Ok(Err(e)) => {
@@ -1548,8 +1559,8 @@ impl BootMenu {
                 // Still loading the kernel, and nothing is asked to change while it
                 // does: a frame committed now is an SPI transfer that leaves the DMA
                 // controller armed for the next kernel to trip over, which is a panic
-                // it cannot even report. The takeover is drawn once and then stands
-                // still. The boot itself is on its own thread and waits for none of it.
+                // it cannot even report. The panel stands still on the menu. The boot
+                // itself is on its own thread and waits for none of it.
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
             None => None,
@@ -1581,11 +1592,10 @@ impl BootMenu {
                 // Each sprite's own size, so none is stretched: the fallback is
                 // 14x14 where the profile icons are 10x8, and router_small is 9x7.
                 let (icon, (icon_w, icon_h)) = match boot::icon_key(&p.name, &p.origin) {
-                    "minimal" => (1, (10.0, 8.0)),
+                    "basic" => (1, (10.0, 8.0)),
                     "desktop" => (2, (10.0, 8.0)),
                     "router" => (3, (9.0, 7.0)),
                     "media" => (4, (10.0, 8.0)),
-                    "graphics" => (5, (10.0, 8.0)),
                     _ => (6, (14.0, 14.0)),
                 };
                 let label = boot::display_name(&p.name);
@@ -1637,11 +1647,10 @@ impl BootMenu {
         // The kernel this profile boots, which every screen below describes.
         let entry = profile.entries.first().cloned().unwrap_or_default();
         let popup_icon = match boot::icon_key(&profile.name, &profile.origin) {
-            "minimal" => 1,
+            "basic" => 1,
             "desktop" => 2,
             "router" => 3,
             "media" => 4,
-            "graphics" => 5,
             _ => 6,
         };
 
@@ -1829,8 +1838,8 @@ impl BootMenu {
                 button = "OK = yes    Back = no".into();
             }
             // A spinner is a frame a second, and with nothing left to wait for those
-            // frames are committed to the panel while the machine is going down: the
-            // boot takeover leaves it alone for the same reason. So the word stands on
+            // frames are committed to the panel while the machine is going down: a
+            // boot leaves it alone for the same reason. So the word stands on
             // its own and the last frame is the one already drawn.
             Some(Popup::Busy(what, rx)) => message.push(match rx {
                 Some(_) => format!("{what} {spin}"),
@@ -1841,6 +1850,28 @@ impl BootMenu {
                 button = "Press any key".into();
             }
             None => {}
+        }
+
+        // Every message line is wrapped to the widest frame, and to as many lines as
+        // fit under the band: what a tool said is one line of any length, and a
+        // profile name can be as long as the frame.
+        if !message.is_empty() {
+            use crate::theme::metric::{
+                POPUP_BODY_PAD, POPUP_HDR_H, POPUP_LINE_H, POPUP_MAX_W, POPUP_PAD_H,
+            };
+            let budget = POPUP_MAX_W - 12 - 2 * POPUP_PAD_H;
+            let room = (i32::from(crate::theme::PANEL_H) - POPUP_HDR_H - 2 * POPUP_BODY_PAD)
+                / POPUP_LINE_H
+                - i32::from(!button.is_empty());
+            let mut wrapped: Vec<String> = Vec::new();
+            for line in &message {
+                let left = (room as usize).saturating_sub(wrapped.len());
+                if left == 0 {
+                    break;
+                }
+                wrapped.extend(crate::font::wrap(line, budget, left));
+            }
+            message = wrapped;
         }
 
         // The exclusive size: what deleting this profile alone would free, which is
@@ -2159,6 +2190,25 @@ mod tests {
             "nothing was said"
         );
         assert_eq!(menu.view().popup_message, ["Last boot failed", "Boot it once first"]);
+    }
+
+    /// A tool's error is one long line; the popup wraps it inside the widest frame.
+    #[test]
+    fn a_long_error_wraps_inside_the_popup() {
+        use crate::theme::metric::{POPUP_MAX_W, POPUP_PAD_H};
+        let mut menu = BootMenu::open(4, AutoStart::Off, Kernels::Modern);
+        menu.profiles = vec![failed("@Basic__Basic-clone__")];
+        menu.popup = Some(Popup::Said(
+            "Refusing to rename the currently booted profile (@Basic__Basic-clone__); \
+             boot into another profile first"
+                .into(),
+        ));
+        let view = menu.view();
+        assert!(view.popup_message.len() > 1, "{:?}", view.popup_message);
+        for line in &view.popup_message {
+            assert!(crate::font::tw(line) <= POPUP_MAX_W - 12 - 2 * POPUP_PAD_H, "{line}");
+        }
+        assert!(!view.popup_message.concat().contains(".."), "{:?}", view.popup_message);
     }
 
     /// A failed row says so, and keeps saying so on a name too long to sit beside it.

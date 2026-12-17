@@ -347,10 +347,11 @@ impl KmsSink {
     /// drops it. Both are waited out here, before any buffer is created on the fd, since a
     /// buffer belongs to the fd that made it.
     ///
-    /// The wait exists because logind activates this session a moment after the unit
-    /// starts, and it was seen to last 10s once in 19 boots for a reason the kernel log
-    /// did not show. Giving up costs a restart that re-pays the whole start-up, so the
-    /// error says what was seen: the card, how long, and which refusal.
+    /// The wait exists because the card's last holder, cog or the flipctl before us,
+    /// can still be letting go when the unit starts. Under a login session it was seen
+    /// to last 10s once in 19 boots for a reason the kernel log did not show. Giving up
+    /// costs a restart that re-pays the whole start-up, so the error says what was
+    /// seen: the card, how long, and which refusal.
     fn open_as_master(path: &Path, limit: Duration) -> std::io::Result<Card> {
         let began = Instant::now();
         let mut card = Card(OpenOptions::new().read(true).write(true).open(path)?);
@@ -436,4 +437,60 @@ impl KmsSink {
 /// opposed to rejecting these particular arguments.
 fn is_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(38) | Some(95))
+}
+
+/// The external output's current mode as "HDMI: 3840x2160 60Hz" (or "DP: ..."), or
+/// `None` with no display on either.
+/// Sysfs answers whether a cable is in; the mode comes from the CRTC driving it.
+pub fn external_mode() -> Option<String> {
+    let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // "card2-HDMI-A-1"
+        let Some((card, conn)) = name.split_once('-') else { continue };
+        let port = if conn.starts_with("HDMI") {
+            "HDMI"
+        } else if conn.starts_with("DP") {
+            "DP"
+        } else {
+            continue;
+        };
+        let status = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        if status.trim() != "connected" {
+            continue;
+        }
+        let Ok(file) =
+            std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/dri/{card}"))
+        else {
+            continue;
+        };
+        let dev = Card(file);
+        let Ok(res) = dev.resource_handles() else { continue };
+        for &c in res.connectors() {
+            let Ok(info) = dev.get_connector(c, false) else { continue };
+            let kind = match info.interface() {
+                connector::Interface::HDMIA => "HDMI",
+                connector::Interface::DisplayPort => "DP",
+                _ => continue,
+            };
+            if kind != port || info.state() != connector::State::Connected {
+                continue;
+            }
+            let crtc = info
+                .current_encoder()
+                .and_then(|e| dev.get_encoder(e).ok())
+                .and_then(|e| e.crtc())
+                .and_then(|h| dev.get_crtc(h).ok());
+            if let Some(mode) = crtc.and_then(|c| c.mode()) {
+                let (w, h) = mode.size();
+                return Some(format!("{port}: {w}x{h} {}Hz", mode.vrefresh()));
+            }
+            // Plugged in, nothing driving it yet: the best mode it offers.
+            if let Some(mode) = info.modes().first() {
+                let (w, h) = mode.size();
+                return Some(format!("{port}: {w}x{h} {}Hz", mode.vrefresh()));
+            }
+        }
+    }
+    None
 }

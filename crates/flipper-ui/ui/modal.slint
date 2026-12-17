@@ -10,6 +10,7 @@
 // drawn; the middle three stay empty.
 import { FlipperTheme } from "@theme";
 import { SelectorFrame, SoftBar } from "frame.slint";
+import { MenuIcons } from "list.slint";
 
 export component Modal inherits Rectangle {
     in property <[string]> lines;
@@ -18,15 +19,26 @@ export component Modal inherits Rectangle {
     // 0 none, 1 left, 4 right: the soft slot flashing after a key press.
     in property <int> pressed_slot: -1;
 
+    // The frame's box, from `theme::metric` by default. A window narrower than the
+    // panel - a portrait page, say - passes its own: `modal_x` and `modal_w` are 256
+    // wide together, so a 144-wide page drew a frame that ran off it and took the
+    // text with it. The two have to move together, which is why they are one pair.
+    in property <length> frame_x: FlipperTheme.modal_x;
+    in property <length> frame_y: FlipperTheme.modal_y;
+    in property <length> frame_w: FlipperTheme.modal_w;
+    in property <length> frame_h: FlipperTheme.modal_h;
+    // A line's height, and the width its text is wrapped to before it gets here.
+    in property <length> line_h: FlipperTheme.modal_line_h;
+
     width: 100%;
     height: 100%;
     background: FlipperTheme.white.with-alpha(FlipperTheme.overlay_alpha);
 
     SelectorFrame {
-        x: FlipperTheme.modal_x;
-        y: FlipperTheme.modal_y;
-        frame_w: FlipperTheme.modal_w;
-        frame_h: FlipperTheme.modal_h;
+        x: root.frame_x;
+        y: root.frame_y;
+        frame_w: root.frame_w;
+        frame_h: root.frame_h;
         filled: true;
         stroke: true;
         shadow: false;
@@ -38,14 +50,14 @@ export component Modal inherits Rectangle {
     }
 
     // Text block centred in the frame, top edge at
-    // modal_y + floor((modal_h - lines * line_h) / 2).
+    // frame_y + floor((frame_h - lines * line_h) / 2).
     for line[i] in root.lines: Text {
-        x: FlipperTheme.modal_x
-            + Math.floor((FlipperTheme.modal_w - (self.width - 1px)) / 2 / 1px) * 1px;
-        y: FlipperTheme.modal_y
-            + Math.floor((FlipperTheme.modal_h
-                - root.lines.length * FlipperTheme.modal_line_h) / 2 / 1px) * 1px
-            + i * FlipperTheme.modal_line_h;
+        x: root.frame_x
+            + Math.floor((root.frame_w - (self.width - 1px)) / 2 / 1px) * 1px;
+        y: root.frame_y
+            + Math.floor((root.frame_h
+                - root.lines.length * root.line_h) / 2 / 1px) * 1px
+            + i * root.line_h;
         text: line;
         font-size: 16px;
         font-family: "FlipCTL Title";
@@ -56,5 +68,84 @@ export component Modal inherits Rectangle {
     SoftBar {
         buttons: [root.left_label, "", "", "", root.right_label];
         pressed_slot: root.pressed_slot;
+    }
+}
+
+// text_page_window (Figma 6321:54883): grey header with a help icon and a title,
+// a body below, a solid 3px shadow. One body line, centred in the body.
+export component TextPageWindow inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    // The opening row's icon number, as MenuIcons numbers them.
+    in property <int> icon;
+
+    width: 100%;
+    height: 100%;
+    background: FlipperTheme.white.with-alpha(FlipperTheme.overlay_alpha);
+
+    property <length> fx: FlipperTheme.text_page_x;
+    property <length> fy: FlipperTheme.text_page_y;
+    property <length> fw: FlipperTheme.text_page_w;
+    property <length> fh: FlipperTheme.text_page_h;
+
+    SelectorFrame {
+        x: root.fx + FlipperTheme.text_page_shadow;
+        y: root.fy + FlipperTheme.text_page_shadow;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.black;
+        radius: FlipperTheme.box;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.white;
+        radius: FlipperTheme.box;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: FlipperTheme.text_page_head_h;
+        filled: true; stroke: false; shadow: false;
+        fill_color: FlipperTheme.text_page_head;
+        radius: FlipperTheme.box;
+        round_bl: false; round_br: false;
+    }
+    SelectorFrame {
+        x: root.fx; y: root.fy;
+        frame_w: root.fw; frame_h: root.fh;
+        filled: false; stroke: true; shadow: false;
+        stroke_color: FlipperTheme.black;
+        radius: FlipperTheme.box;
+    }
+
+    Image {
+        x: root.fx + FlipperTheme.text_page_icon_x;
+        y: root.fy + FlipperTheme.text_page_icon_y;
+        width: 14px;
+        height: 14px;
+        source-clip-x: 0;
+        source-clip-y: 0;
+        source-clip-width: 14;
+        source-clip-height: 14;
+        source: MenuIcons.of(root.icon);
+        colorize: FlipperTheme.black;
+    }
+    Text {
+        x: root.fx + FlipperTheme.text_page_title_x;
+        y: root.fy + FlipperTheme.text_page_title_y;
+        text: root.title;
+        font-size: 16px;
+        font-family: "FlipCTL Title";
+        color: FlipperTheme.black;
+    }
+    Text {
+        x: root.fx + Math.floor((root.fw - (self.width - 1px)) / 2 / 1px) * 1px;
+        y: root.fy + FlipperTheme.text_page_head_h
+            + Math.floor((root.fh - FlipperTheme.text_page_head_h - FlipperTheme.modal_line_h) / 2 / 1px) * 1px;
+        text: root.body;
+        font-size: 16px;
+        font-family: "FlipCTL Title";
+        color: FlipperTheme.black;
     }
 }

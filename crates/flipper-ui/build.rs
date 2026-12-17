@@ -1,5 +1,4 @@
-//! Generates the crate's themes from tokens.toml, its copy from locales/*.toml, and
-//! compiles the components.
+//! Generates the crate's themes from tokens.toml and compiles the components.
 //!
 //! The generators live in flipper-tokens, so a hosted app's build produces the
 //! same theme from the same parse of the same file.
@@ -121,6 +120,31 @@ fn i18n(out: &std::path::Path) {
         out_text.push_str("    ],\n");
     }
     out_text.push_str("];\n");
+
+    // The English text as a second key. Upstream's label literals are the source
+    // words; translating them by id would mean rewriting every one back to an id and
+    // doing it again next time upstream rewords a label. So a lookup that misses the
+    // ids tries the English text, which is what the code actually holds.
+    out_text.push_str(
+        "\n/// Per locale, English source text -> its text there, sorted by the English.\npub static ALIASES: &[&[(&str, &str)]] = &[\n",
+    );
+    let source_texts = &locales[source].texts;
+    for locale in &locales {
+        let mut pairs: Vec<(&str, &str)> = source_texts
+            .iter()
+            .zip(locale.texts.iter())
+            .map(|((_, en), (_, text))| (en.as_str(), text.as_str()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        pairs.dedup_by(|a, b| a.0 == b.0);
+        out_text.push_str("    &[\n");
+        for (en, text) in pairs {
+            out_text.push_str(&format!("        ({en:?}, {text:?}),\n"));
+        }
+        out_text.push_str("    ],\n");
+    }
+    out_text.push_str("];\n");
+
     write_if_changed(&out.join("i18n_generated.rs"), &out_text);
 }
 
@@ -141,12 +165,36 @@ fn compile_slint(theme: &std::path::Path) {
 
     std::env::set_var("SLINT_FONT_SIZES", "16");
 
-    let mut libs = std::collections::HashMap::new();
-    libs.insert("theme".to_string(), theme.to_path_buf());
+    // The theme is a library path, so a component reaches it as `@theme` wherever it sits.
+    let config = || {
+        let mut libs = std::collections::HashMap::new();
+        libs.insert("theme".to_string(), theme.to_path_buf());
+        slint_build::CompilerConfiguration::new()
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)
+            .with_library_paths(libs)
+    };
 
-    let config = slint_build::CompilerConfiguration::new()
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)
-        .with_library_paths(libs);
+    slint_build::compile_with_config("ui/screens.slint", config())
+        .expect("compile ui/screens.slint");
 
-    slint_build::compile_with_config("ui/screens.slint", config).expect("compile ui/screens.slint");
+    // `tests/portrait_row.slint` is a fixture for `tests/portrait_ui.rs` rather than a
+    // component flipctl draws, so it is compiled on its own and the test includes the
+    // result by path. Through `ui/screens.slint` it would be a test fixture inside the
+    // production module, drawn by flipctl and never called.
+    //
+    // `compile_with_output_path` prints no cargo messages, so `SLINT_INCLUDE_GENERATED`
+    // still points at `ui/screens.slint` and a second entry cannot take `include_modules!`
+    // over.
+    println!("cargo:rerun-if-changed=tests/portrait_row.slint");
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let deps = slint_build::compile_with_output_path(
+        manifest.join("tests/portrait_row.slint"),
+        out.join("portrait_row.rs"),
+        config(),
+    )
+    .expect("compile tests/portrait_row.slint");
+    for dep in deps {
+        println!("cargo:rerun-if-changed={}", dep.display());
+    }
 }

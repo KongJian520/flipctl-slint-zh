@@ -82,8 +82,18 @@ pub fn t<'a>(key: &'a str) -> &'a str {
     if let Some(text) = find(texts(index()), key) {
         return text;
     }
+    // Not an id: try the English text, sorted table built from the same rows. The
+    // code upstream writes holds English literals; this is what lets them be
+    // translated without being renamed back to ids.
+    if let Some(text) = find(aliases(index()), key) {
+        return text;
+    }
     // `en` is the source language, so it is what a half-translated locale falls back to.
     find(texts(0), key).unwrap_or(key)
+}
+
+fn aliases(at: usize) -> &'static [(&'static str, &'static str)] {
+    ALIASES[at]
 }
 
 /// The source language's table: every id the build carries, sorted.
