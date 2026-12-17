@@ -2014,7 +2014,7 @@ mod detail {
             .map(|r| ModemRun {
                 x: px(r.x),
                 y: px(r.y),
-                text: r.text.as_str().into(),
+                text: flipper_ui::strings::t(&r.text).into(),
                 item: r.item as i32,
                 dim: r.tone == Tone::Dim,
                 right: r.right,
@@ -2035,7 +2035,7 @@ mod detail {
             let signal = v.items.iter().position(|i| i.what == flipper_ui::modem::What::Signal);
             screen.set_modem_bars_item(signal.map_or(-1, |i| i as i32));
         }
-        screen.set_modem_message(v.message.as_str().into());
+        screen.set_modem_message(flipper_ui::strings::t(&v.message).into());
         screen.set_modem_buttons(super::demo::labels(&m.buttons()));
     }
 
