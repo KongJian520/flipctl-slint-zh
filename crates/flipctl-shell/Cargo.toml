@@ -1,0 +1,34 @@
+[package]
+name = "flipctl-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "flipctl's screens and render loop, on the panel, a compositor or a PNG"
+
+[features]
+default = []
+# The panel, its buttons, the modem and system sleep: only a real device has a
+# ModemManager, and a USB-C port to hand back before sleeping.
+device = ["slint", "dep:flipper-boot", "flipper-ui/device", "flipper-sys/device", "flipper-sys/modem", "flipper-sys/logind"]
+remote = ["device", "dep:flipper-remote"]
+slint = ["dep:flipper-ui", "dep:flipper-host", "dep:flipper-vmodel", "flipper-ui/screens", "dep:png", "dep:slint", "dep:qrcodegen"]
+# Present through a compositor rather than to the card, and take its keys.
+wayland = ["device", "flipper-host/wayland", "flipper-host/bundle"]
+# Let the GPU turn a hosted app's frames into panel frames.
+gpu = ["wayland", "flipper-host/gpu"]
+
+[dependencies]
+flipper-ui = { workspace = true, optional = true }
+flipper-host = { path = "../flipper-host", optional = true }
+flipper-sys = { path = "../flipper-sys" }
+flipper-vmodel = { path = "../flipper-vmodel", optional = true }
+flipper-boot = { path = "../flipper-boot", optional = true }
+flipper-remote = { path = "../flipper-remote", optional = true }
+png = { version = "0.17", optional = true }
+qrcodegen = { version = "1.8", optional = true }
+slint = { version = "1.17", default-features = false, features = ["compat-1-2", "renderer-software", "std", "unsafe-single-threaded"], optional = true }
+
+[dev-dependencies]
+# Its element search reads where each Text was laid out.
+i-slint-backend-testing = "1.17"

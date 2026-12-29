@@ -34,18 +34,40 @@
 //! }
 //! ```
 
+pub use flipper_host::Rotate;
+pub use flipper_sys::status::{Status, StatusSource};
+pub use flipper_sys::Ethernet;
 pub use flipper_ui::key::FlipperKey;
 pub use flipper_ui::platform::Touch;
-pub use flipper_ui::status::{Status, StatusSource};
-pub use flipper_ui::{dropdown, font, keyboard, paint, pixel, theme};
-pub use flipper_ui::{Ethernet, Rotate};
+pub use flipper_ui::{font, paint, pixel, theme};
+pub use flipper_vmodel::{dropdown, keyboard};
 
 pub mod app;
 pub mod ask;
+#[cfg(feature = "audio")]
+pub mod audio;
+#[cfg(feature = "bluetooth")]
+pub mod bluetooth;
+#[cfg(any(
+    feature = "storage",
+    feature = "network",
+    feature = "input",
+    feature = "serial",
+    feature = "bluetooth"
+))]
+pub mod devices;
+#[cfg(feature = "input")]
+pub mod input;
+#[cfg(feature = "network")]
+pub mod network;
 pub mod port;
 pub mod portrait;
 #[cfg(feature = "render")]
 pub mod render;
+#[cfg(feature = "serial")]
+pub mod serial;
+#[cfg(feature = "storage")]
+pub mod storage;
 pub use app::{
     choice, gauge, heading, item, pair, redraw, rule, text, App, Item, Page, Row, Text, Ui,
 };
@@ -55,7 +77,9 @@ pub use port::device_port_name;
 /// The touchpad and the motor, which a hosted app opens itself: the compositor has
 /// no pointer, so the pad reaches nobody unless somebody reads it.
 #[cfg(feature = "device")]
-pub use flipper_ui::{evdev::TouchpadSource, haptic::Haptic};
+pub use flipper_sys::haptic::Haptic;
+#[cfg(feature = "device")]
+pub use flipper_ui::evdev::TouchpadSource;
 
 /// Put a status reading on the panel's bar.
 ///

@@ -310,6 +310,9 @@ drop_row_gap        = 2     # ROW_GAP, so rows stack on a 15px pitch
 drop_selector_x     = 2     # internet_radio.js SELECTOR_X
 drop_selector_w     = 252   # SELECTOR_W
 drop_selector_h     = 15    # SELECTOR_H
+# The device rows are the dropdown row with the device's icon in the chip,
+# before its name, the two centred together. Ours, not the prototype's.
+device_icon_gap     = 3     # between the icon and the name
 # The picker that opens over the chip, which is the chip grown downwards: same
 # width, same fill, same radius, one line per option with a rule between them, and
 # a pixel of the fill left clear at the top and bottom. N options come to
@@ -626,7 +629,7 @@ menu  = 3   # MenuSelectorFrame, dialog body
 box   = 4   # MessageBox, bottom-bar button top corners, keyboard container
 
 [timing]
-press_flash_ms   = 30    # bottom-bar button, next scene usually replaces the view
+press_flash_ms   = 30    # longest a press waits for its flash to be drawn, see docs/inventory.md
 toast_ms         = 1600  # wifi.js, how long a modal's pill stays up
 notice_ms        = 1000  # app manager's installed, uninstalled and already-installed dialogs, which close themselves
 chevron_flash_ms = 120   # toggle chevron tap, must outlast the 200ms icon tick

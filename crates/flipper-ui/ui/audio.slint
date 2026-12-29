@@ -1,0 +1,13 @@
+// The audio device rows: where an app's sound goes, and where it comes from. Device
+// rows like any other, named for what they choose.
+import { DeviceLine, DeviceRow } from "device.slint";
+
+export { DeviceRow }
+
+// Where the sound goes: the panel's speaker or headphones, HDMI, DisplayPort, or
+// anything else by its name alone.
+export component AudioOutput inherits DeviceLine {}
+
+// Where the sound comes from: the internal microphone, the headset's while
+// something is in the jack, or anything else by its name alone.
+export component AudioInput inherits DeviceLine {}

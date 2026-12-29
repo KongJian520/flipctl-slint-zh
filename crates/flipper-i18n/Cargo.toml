@@ -1,0 +1,8 @@
+[package]
+name = "flipper-i18n"
+# Literal rather than inherited, like flipper-ui: an app's build takes these crates
+# by path from outside the workspace.
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The panel's copy, in every language the build carries: the strings module, its locales and the generator"

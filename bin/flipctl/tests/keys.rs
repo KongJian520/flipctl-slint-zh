@@ -12,7 +12,7 @@ const SOURCE: &str = include_str!("../src/main.rs");
 /// and so on. A dotted string that does not start with one of these is a filename or
 /// a version, not an id.
 fn groups() -> Vec<&'static str> {
-    let mut groups: Vec<&'static str> = flipper_ui::strings::ids()
+    let mut groups: Vec<&'static str> = flipper_i18n::ids()
         .iter()
         .filter_map(|(id, _)| id.split('.').next())
         .collect();
@@ -60,7 +60,7 @@ fn every_key_the_panel_uses_has_text() {
     let groups = groups();
     let missing: Vec<&str> = keys_in(SOURCE, &groups)
         .into_iter()
-        .filter(|key| !flipper_ui::strings::has(key))
+        .filter(|key| !flipper_i18n::has(key))
         .collect();
     assert!(missing.is_empty(), "no text for these ids: {missing:?}");
 }

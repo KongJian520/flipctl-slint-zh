@@ -536,6 +536,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1217,6 +1223,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "enum-primitive-derive"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba7795da175654fe16979af73f81f26a8ea27638d8d9823d317016888a63dc4c"
+dependencies = [
+ "num-traits",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "enumflags2"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1418,32 +1435,133 @@ dependencies = [
 name = "flipctl"
 version = "0.1.0"
 dependencies = [
- "flipper-ui",
- "png 0.17.16",
- "qrcodegen",
- "slint",
+ "flipctl-shell",
+ "flipper-host",
+ "flipper-i18n",
+ "flipper-sys",
 ]
 
 [[package]]
 name = "flipctl-app"
 version = "0.1.0"
 dependencies = [
+ "flipper-host",
+ "flipper-sys",
  "flipper-tokens",
  "flipper-ui",
+ "flipper-vmodel",
  "i-slint-common",
+ "libc",
  "png 0.17.16",
+ "pulseaudio",
  "slint",
  "slint-build",
+ "zbus",
+]
+
+[[package]]
+name = "flipctl-shell"
+version = "0.1.0"
+dependencies = [
+ "flipper-boot",
+ "flipper-host",
+ "flipper-remote",
+ "flipper-sys",
+ "flipper-ui",
+ "flipper-vmodel",
+ "i-slint-backend-testing",
+ "png 0.17.16",
+ "qrcodegen",
+ "slint",
+]
+
+[[package]]
+name = "flipper-boot"
+version = "0.1.0"
+dependencies = [
+ "flipper-log",
+ "flipper-sys",
+ "flipper-vmodel",
 ]
 
 [[package]]
 name = "flipper-boot-menu"
 version = "0.1.0"
 dependencies = [
+ "flipper-boot",
+ "flipper-sys",
  "flipper-tokens",
  "flipper-ui",
+ "flipper-vmodel",
  "slint",
  "slint-build",
+]
+
+[[package]]
+name = "flipper-data"
+version = "0.1.0"
+
+[[package]]
+name = "flipper-gfx"
+version = "0.1.0"
+dependencies = [
+ "drm",
+ "drm-ffi",
+ "flipper-log",
+ "flipper-tokens",
+ "i-slint-common",
+ "libc",
+ "slint",
+]
+
+[[package]]
+name = "flipper-host"
+version = "0.1.0"
+dependencies = [
+ "backhand",
+ "base64",
+ "flipper-data",
+ "flipper-gfx",
+ "flipper-log",
+ "flipper-sys",
+ "khronos-egl",
+ "libc",
+ "libloading",
+ "serde",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "flipper-i18n"
+version = "0.1.0"
+
+[[package]]
+name = "flipper-log"
+version = "0.1.0"
+
+[[package]]
+name = "flipper-remote"
+version = "0.1.0"
+dependencies = [
+ "flipper-gfx",
+ "flipper-host",
+ "flipper-sys",
+ "flipper-vmodel",
+]
+
+[[package]]
+name = "flipper-sys"
+version = "0.1.0"
+dependencies = [
+ "flipper-data",
+ "flipper-log",
+ "libc",
+ "serde_json",
+ "zbus",
 ]
 
 [[package]]
@@ -1457,26 +1575,28 @@ dependencies = [
 name = "flipper-ui"
 version = "0.1.0"
 dependencies = [
- "backhand",
- "base64",
  "cursive",
- "drm",
- "drm-ffi",
+ "flipper-data",
+ "flipper-gfx",
+ "flipper-i18n",
+ "flipper-log",
+ "flipper-sys",
  "flipper-tokens",
- "i-slint-common",
- "khronos-egl",
+ "flipper-vmodel",
  "libc",
- "libloading",
  "png 0.17.16",
- "serde",
- "serde_json",
  "slint",
  "slint-build",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
- "zbus",
+]
+
+[[package]]
+name = "flipper-vmodel"
+version = "0.1.0"
+dependencies = [
+ "flipper-data",
+ "flipper-gfx",
+ "flipper-i18n",
+ "flipper-log",
 ]
 
 [[package]]
@@ -3882,6 +4002,22 @@ name = "pulp-wasm-simd-flag"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
+name = "pulseaudio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ba79a4c6904c987cc31fa50e9b750539404511c2dbd9ce95e5e58444177a21e"
+dependencies = [
+ "bitflags 2.13.1",
+ "byteorder",
+ "enum-primitive-derive",
+ "futures",
+ "log",
+ "mio",
+ "num-traits",
+ "thiserror 1.0.69",
+]
 
 [[package]]
 name = "pxfm"

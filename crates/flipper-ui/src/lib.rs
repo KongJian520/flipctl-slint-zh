@@ -3,73 +3,11 @@
 //! Three consumers: flipperos-installer (size-critical, maskrom-loaded),
 //! flipper-boot-menu (Falcon initramfs) and flipctl, the system launcher.
 
-pub mod anim;
-pub mod app;
-pub mod battery;
-pub mod boot;
-pub mod boot_menu;
-pub mod bundle;
-pub mod catalogue;
-pub mod charging;
-pub mod claim;
-pub mod component;
-pub mod dropdown;
-#[cfg(feature = "device")]
-pub mod evdev;
-pub mod fetch;
-pub mod font;
-#[cfg(feature = "gpu")]
-pub mod gpu;
-#[cfg(feature = "device")]
-pub mod haptic;
-pub mod ipc;
-pub mod key;
-pub mod keyboard;
-#[cfg(feature = "device")]
-pub mod kms;
-pub mod layout;
-pub mod leds;
-pub mod log;
-pub mod mascot;
-pub mod mm;
-pub mod modem;
-pub mod net;
-pub mod net_leds;
-pub mod netlink;
-pub mod nl80211;
-pub mod old_flipctl_loader;
-pub mod paint;
-pub mod pixel;
-pub mod platform;
-pub mod popup;
-pub mod profile_update;
-#[cfg(feature = "remote")]
-pub mod remote;
-pub mod route_watch;
-pub mod scale;
-pub mod screen_rec;
-pub mod script;
-pub mod settings;
-pub mod simsel;
-#[cfg(feature = "slint")]
-pub mod slint_render;
-pub mod status;
-pub mod strings;
-#[cfg(feature = "wayland")]
-pub mod sway;
-pub mod switcher;
-pub mod sysinfo;
-pub mod system;
+/// The panel's copy lives in `flipper-i18n`, so view models can reach it too.
+pub use flipper_i18n as strings;
+
 #[cfg(feature = "tui")]
 pub mod tui;
-pub mod update;
-pub mod usb_pd;
-pub mod watch;
-pub mod wifi;
-#[cfg(feature = "wayland")]
-pub mod wl;
-#[cfg(feature = "wayland")]
-pub mod wl_sink;
 
 /// The compiled .slint components.
 ///
@@ -82,17 +20,19 @@ pub mod ui {
     slint::include_modules!();
 }
 
-/// Design tokens, generated from tokens.toml at build time.
-#[allow(dead_code)]
-pub mod theme {
-    include!(concat!(env!("OUT_DIR"), "/theme.rs"));
-}
+pub use flipper_log::{self as log, logline};
 
-pub use app::{AppEntry, Rotate};
+// The pixels, fonts, keys, theme and panel live in flipper-gfx, and are here
+// under their old names for everything that reaches them through this crate.
+#[cfg(feature = "slint")]
+pub use flipper_gfx::slint_render;
+#[cfg(feature = "device")]
+pub use flipper_gfx::{evdev, kms};
+pub use flipper_gfx::{font, key, paint, pixel, platform, scale, theme};
+
 pub use font::BitmapFont;
 pub use key::{FlipperKey, KeyEvent};
 pub use paint::Surface;
 pub use pixel::{Gray8, Rect};
 pub use platform::{Frame, FrameSink, InputSource};
-pub use status::{Ethernet, Status, StatusSource};
 pub use theme::{PANEL_H, PANEL_W};

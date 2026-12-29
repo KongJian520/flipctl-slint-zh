@@ -143,8 +143,8 @@ and that no `del` key exists.
 ## The Wi-Fi page, ported 2026-09-02
 
 `apps/wifi.js` and its five server endpoints, transcribed into `ui/wifi.slint`,
-`src/wifi.rs` and the state machine in `bin/flipctl`. Four places where the port
-does not do what the prototype does, and why:
+`src/wifi.rs` and the state machine in `crates/flipctl-shell`. Four places where the
+port does not do what the prototype does, and why:
 
 **Truncation ends in `..`, not an ellipsis.** `ellipsizeTo` appends U+2026 and the
 panel's fonts are printable ASCII only, so the prototype's own glyph table
@@ -168,6 +168,11 @@ One prototype bug is not reproduced. The connect prompt keeps its keyboard on
 screen under a wash while nmcli works; here the page comes back with the spinner
 over its own list, which is the same state the saved-profile join already showed,
 and a refusal reopens the keyboard with nmcli's own reason under the field.
+
+Nor is a second, found 2026-12-23. The saved-networks modal is sized to its
+longest name with 5px to the name's right, and the selector's 7px chevron bar is
+drawn over those 5px and the name's last letter. Here the right side keeps the
+bar's width and 5px before it, both in the modal's width and where a name is cut.
 
 ## Internet radio, ported 2026-09-03
 
@@ -740,7 +745,7 @@ the docs repository). This is where it parts from `modem5g.js`.
 - **ModemManager over D-Bus, no processes.** The prototype's page ran `mmcli`
   three times and `qmicli` once per refresh. `qmicli` never worked on a device:
   `qmi-proxy` accepts only root, so cell ID, TAC, PCI, EARFCN, band, RSRP, RSRQ and
-  SINR were always empty. `mm.rs` holds one system-bus connection (zbus), reads every
+  SINR were always empty. `modem_manager.rs` holds one system-bus connection (zbus), reads every
   modem with `GetManagedObjects` and reads again when ModemManager signals a change.
   The status bar's own `mmcli` thread, every 5 s, went with it.
 - **One `5G Modem` entry per modem**, with the port name (`M.2`, `USB-A`, `USB-C2`,
@@ -1018,3 +1023,11 @@ menu.js lays rows in a 224px container, so a row's status ended at x223 while th
 selector and the dividers run to x251/x247. The Figma menus (e.g. 6553:228905) end
 the value 5px inside the selector, at x247. A row is now the selector's width (247,
 or 244 beside the scrollbar); `list_container_w` is no longer read.
+
+## Press flash, 2026-12-16
+
+The prototype holds a press flash for 30ms and then acts. The port acts on the turn
+after the frame with the flash in it has been committed instead, so the inverted row
+is on glass for one frame, about 28ms. Measured on Ok in the menu, key to new screen
+on glass went from 58ms (41..70) to 41ms (41..48). `press_flash_ms` remains as the
+longest a press waits when no frame with its flash is drawn.
