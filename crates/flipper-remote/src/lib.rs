@@ -680,7 +680,7 @@ fn apps_json() -> String {
             }
             let have = flipper_host::catalogue::have(offer, &roots, &installed);
             out.push_str(&format!(
-                "{{\"name\":\"{}\",\"path\":\"{}\",\"folder\":\"{}\",\"size\":\"{}\",\"version\":\"{}\",\"runtime\":\"{}\",\"installed\":{},\"update\":{},\"icon\":\"{}\"}}",
+                "{{\"name\":\"{}\",\"path\":\"{}\",\"folder\":\"{}\",\"size\":\"{}\",\"version\":\"{}\",\"runtime\":\"{}\",\"installed\":{},\"update\":{},\"from\":\"{}\",\"icon\":\"{}\"}}",
                 escape(&offer.name),
                 escape(&offer.path),
                 escape(offer.folder()),
@@ -689,6 +689,10 @@ fn apps_json() -> String {
                 escape(&offer.runtime),
                 have == flipper_host::catalogue::Have::Installed,
                 matches!(have, flipper_host::catalogue::Have::Update(_)),
+                escape(match &have {
+                    flipper_host::catalogue::Have::Update(from) => from,
+                    _ => "",
+                }),
                 escape(&offer.icon)
             ));
         }
@@ -763,7 +767,8 @@ fn remove_one(shared: &Arc<Shared>, key: &str) -> Result<String, String> {
     Ok(format!("{} uninstalled", app.name))
 }
 
-/// Ask the panel to start the installed app with this key.
+/// Ask the panel to start the installed app with this key, or to bring it to the
+/// front when it is already running.
 ///
 /// Checked here and started there: the name is resolved now so a stale page gets
 /// told, and the launch itself is left to the loop, which is where the runtime
@@ -771,13 +776,15 @@ fn remove_one(shared: &Arc<Shared>, key: &str) -> Result<String, String> {
 fn run_one(shared: &Arc<Shared>, key: &str) -> Result<String, String> {
     let apps = flipper_host::bundle::discover_all(&flipper_host::app::roots());
     let app = apps.iter().find(|a| a.key == key).ok_or_else(|| "no such app".to_string())?;
-    if shared.running.lock().map(|r| r.contains(&app.name)).unwrap_or(false) {
-        return Ok(format!("{} is already running", app.name));
-    }
+    let running = shared.running.lock().map(|r| r.contains(&app.name)).unwrap_or(false);
     match shared.launch.lock() {
         Ok(mut slot) => {
             *slot = Some(key.to_string());
-            Ok(format!("{} starting", app.name))
+            Ok(if running {
+                format!("{} brought to the front", app.name)
+            } else {
+                format!("{} starting", app.name)
+            })
         }
         Err(_) => Err("the panel is not listening".to_string()),
     }
